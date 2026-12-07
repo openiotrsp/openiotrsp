@@ -96,14 +96,14 @@ func TestIndirectInstallationResultClosesRememberedTrigger(t *testing.T) {
 	t.Run("other signed notification", func(t *testing.T) {
 		t.Parallel()
 		fx := startIndirectDownload(t, 0x26, bytes.Repeat([]byte{0x26}, 16))
+		euiccDER, eumDER := storeForwardCertificates(t, fx.ctx, fx.store, fx.eidKey)
 		before := notificationCalls(fx.transport)
-		notice := marshalTLV(t, bertlv.NewChildren(tagHandleNotify, samplePendingNotification(t, fx.eid, 7, "enable")))
+		pending := samplePendingNotification(t, fx.eid, 7, "enable")
+		notice := marshalTLV(t, bertlv.NewChildren(tagHandleNotify, pending))
 		response := handleTLV(t, fx.ctx, fx.handler, notice)
 		assertEmptyNotification(t, response)
 		waitNotificationCalls(t, fx.transport, before+1)
-		if !bytes.Equal(lastNotification(t, fx.transport), notice) {
-			t.Fatal("OtherSignedNotification was rewritten")
-		}
+		assertExpandedOtherSigned(t, lastNotification(t, fx.transport), marshalTLV(t, pending), euiccDER, eumDER)
 		assertStillPending(t, fx)
 	})
 

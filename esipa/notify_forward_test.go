@@ -63,6 +63,199 @@ func TestForwardDeleteNotificationToSMDP(t *testing.T) {
 	}
 }
 
+func TestForwardCompactOtherSignedNotificationExpandsCertificates(t *testing.T) {
+	t.Parallel()
+
+	for i, kind := range []string{"delete", "enable", "disable"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			store := memory.New()
+			eid := testEID(byte(0xA0 + i))
+			eidKey := hex.EncodeToString(eid)
+			registerForwardDevice(t, ctx, store, eidKey)
+			euiccDER, eumDER := storeForwardCertificates(t, ctx, store, eidKey)
+			iccid := bytes.Repeat([]byte{0x98}, 10)
+			pending := compactOtherSignedNotification(t, eid, int64(180+i), kind, deleteNotificationAddress, iccid,
+				bertlv.NewValue(tagOctetString, []byte{0x99}),
+			)
+			compact := marshalTLV(t, pending)
+			transport := notificationTransport()
+			handler := newForwardHandler(store, transport, nil)
+
+			response := handleTLV(t, ctx, handler, marshalTLV(t, esipaNotification(pending)))
+			assertEmptyNotification(t, response)
+			waitNotificationCalls(t, transport, 1)
+			posted := lastNotificationCall(t, transport)
+			if posted.address != deleteNotificationAddress {
+				t.Fatalf("SM-DP+ address = %q, want %s", posted.address, deleteNotificationAddress)
+			}
+			assertExpandedOtherSigned(t, posted.payload, compact, euiccDER, eumDER)
+			notifications, err := store.ListNotifications(ctx, storage.DefaultTenantID, eidKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(notifications) != 1 || notifications[0].Kind != kind || !bytes.Equal(notifications[0].Payload, compact) {
+				t.Fatalf("stored notification = %#v, want compact %s payload", notifications, kind)
+			}
+			waitForwarded(t, ctx, store, eidKey, int64(180+i))
+		})
+	}
+}
+
+func TestForwardCompactOtherSignedKeepsSignedBytes(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := memory.New()
+	eid := testEID(0xB1)
+	eidKey := hex.EncodeToString(eid)
+	registerForwardDevice(t, ctx, store, eidKey)
+	euiccDER, eumDER := storeForwardCertificates(t, ctx, store, eidKey)
+	meta := longLengthTLV(t, tagNotificationMeta, joinBytes(
+		marshalTLV(t, mustTestIntegerTLV(t, bertlv.ContextSpecific.Primitive(0), 179)),
+		marshalTLV(t, mustTestBitStringTLV(t, bertlv.ContextSpecific.Primitive(1), notificationEventBits("delete"))),
+		marshalTLV(t, bertlv.NewValue(bertlv.Universal.Primitive(12), []byte(deleteNotificationAddress))),
+	))
+	signature := marshalTLV(t, bertlv.NewValue(tagSignature, bytes.Repeat([]byte{0x5a}, 64)))
+	compact, err := encodeTLV(bertlv.ContextSpecific.Constructed(1), joinBytes(
+		marshalTLV(t, bertlv.NewValue(tagEID, eid)),
+		meta,
+		signature,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreNotification(ctx, storage.DefaultTenantID, storage.Notification{
+		EID: eidKey, SequenceNumber: 179, Kind: "delete", Payload: compact,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	transport := notificationTransport()
+	handler := newForwardHandler(store, transport, nil)
+	queued, err := handler.ForwardStoredNotification(ctx, eidKey, 179)
+	if err != nil || !queued {
+		t.Fatalf("ForwardStoredNotification() = %v, %v", queued, err)
+	}
+	waitNotificationCalls(t, transport, 1)
+	posted := lastNotification(t, transport)
+	assertExpandedOtherSigned(t, posted, compact, euiccDER, eumDER)
+	if !bytes.Contains(posted, meta) || !bytes.Contains(posted, signature) {
+		t.Fatal("ES9+ body re-encoded BF2F or 5F37")
+	}
+	notifications, err := store.ListNotifications(ctx, storage.DefaultTenantID, eidKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(notifications[0].Payload, compact) || notifications[0].ForwardedAt == nil {
+		t.Fatalf("stored notification changed or was not accepted: %#v", notifications[0])
+	}
+}
+
+func TestForwardCompactOtherSignedMissingCertificates(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := memory.New()
+	eid := testEID(0xB2)
+	eidKey := hex.EncodeToString(eid)
+	registerForwardDevice(t, ctx, store, eidKey)
+	pending := compactOtherSignedNotification(t, eid, 181, "delete", deleteNotificationAddress, nil)
+	compact := marshalTLV(t, pending)
+	transport := notificationTransport()
+	handler := newForwardHandler(store, transport, nil)
+
+	response := handleTLV(t, ctx, handler, marshalTLV(t, esipaNotification(pending)))
+	assertEmptyNotification(t, response)
+	waitForwardState(t, ctx, store, eidKey, 181, func(notification storage.Notification) bool {
+		return notification.ForwardedAt == nil && !notification.ForwardRequired && strings.Contains(notification.ForwardError, "certificate")
+	})
+	time.Sleep(80 * time.Millisecond)
+	if calls := notificationCalls(transport); calls != 0 {
+		t.Fatalf("ES9+ calls = %d, want none without certificates", calls)
+	}
+	notifications, err := store.ListNotifications(ctx, storage.DefaultTenantID, eidKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(notifications[0].Payload, compact) {
+		t.Fatalf("stored payload = %x, want compact %x", notifications[0].Payload, compact)
+	}
+}
+
+func TestForwardCompactOtherSignedPrefersMessageCertificates(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := memory.New()
+	eid := testEID(0xB3)
+	eidKey := hex.EncodeToString(eid)
+	registerForwardDevice(t, ctx, store, eidKey)
+	storeForwardCertificates(t, ctx, store, eidKey)
+	messageEUICC := certificateWrapper(6, 0x31)
+	messageEUM := certificateWrapper(5, 0x32)
+	pending := compactOtherSignedNotification(t, eid, 182, "delete", deleteNotificationAddress, nil, messageEUICC, messageEUM)
+	compact := marshalTLV(t, pending)
+	euiccDER, err := otherSignedCertificate(marshalTLV(t, messageEUICC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eumDER, err := otherSignedCertificate(marshalTLV(t, messageEUM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := notificationTransport()
+	handler := newForwardHandler(store, transport, nil)
+	response := handleTLV(t, ctx, handler, marshalTLV(t, esipaNotification(pending)))
+	assertEmptyNotification(t, response)
+	waitNotificationCalls(t, transport, 1)
+	assertExpandedOtherSigned(t, lastNotification(t, transport), compact, euiccDER, eumDER)
+}
+
+func TestForwardCompactOtherSignedStripsEsipaWrapper(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := memory.New()
+	eid := testEID(0xB4)
+	eidKey := hex.EncodeToString(eid)
+	registerForwardDevice(t, ctx, store, eidKey)
+	euiccDER, eumDER := storeForwardCertificates(t, ctx, store, eidKey)
+	pending := compactOtherSignedNotification(t, eid, 183, "enable", deleteNotificationAddress, nil)
+	compact := marshalTLV(t, pending)
+	list, err := encodeTLV(tagNotificationList, compact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped, err := encodeTLV(tagHandleNotify, list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreNotification(ctx, storage.DefaultTenantID, storage.Notification{
+		EID: eidKey, SequenceNumber: 183, Kind: "enable", Payload: wrapped,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	transport := notificationTransport()
+	handler := newForwardHandler(store, transport, nil)
+	if queued, err := handler.ForwardStoredNotification(ctx, eidKey, 183); err != nil || !queued {
+		t.Fatalf("ForwardStoredNotification() = %v, %v", queued, err)
+	}
+	waitNotificationCalls(t, transport, 1)
+	posted := lastNotification(t, transport)
+	assertExpandedOtherSigned(t, posted, compact, euiccDER, eumDER)
+	if bytes.Contains(posted, list) {
+		t.Fatal("ES9+ body kept the ESipa pendingNotification CHOICE arm")
+	}
+	notifications, err := store.ListNotifications(ctx, storage.DefaultTenantID, eidKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(notifications[0].Payload, wrapped) {
+		t.Fatal("stored payload was rewritten")
+	}
+}
+
 func TestForwardSkipsNotificationAddressedToEIM(t *testing.T) {
 	t.Parallel()
 
@@ -589,6 +782,121 @@ func waitForwardState(t *testing.T, ctx context.Context, store storage.Store, ei
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+func compactOtherSignedNotification(t *testing.T, eid []byte, sequence int64, kind, address string, iccid []byte, extra ...*bertlv.TLV) *bertlv.TLV {
+	t.Helper()
+	meta := []*bertlv.TLV{
+		mustTestIntegerTLV(t, bertlv.ContextSpecific.Primitive(0), sequence),
+		mustTestBitStringTLV(t, bertlv.ContextSpecific.Primitive(1), notificationEventBits(kind)),
+		bertlv.NewValue(bertlv.Universal.Primitive(12), []byte(address)),
+	}
+	if len(iccid) > 0 {
+		meta = append(meta, bertlv.NewValue(tagEID, append([]byte(nil), iccid...)))
+	}
+	children := []*bertlv.TLV{
+		bertlv.NewValue(tagEID, append([]byte(nil), eid...)),
+		bertlv.NewChildren(tagNotificationMeta, meta...),
+		bertlv.NewValue(tagSignature, bytes.Repeat([]byte{0x5a}, 64)),
+	}
+	return bertlv.NewChildren(bertlv.ContextSpecific.Constructed(1), append(children, extra...)...)
+}
+
+func certificateWrapper(contextNumber uint64, marker byte) *bertlv.TLV {
+	return bertlv.NewChildren(bertlv.ContextSpecific.Constructed(contextNumber),
+		bertlv.NewChildren(tagSequence, bertlv.NewValue(tagOctetString, []byte{marker})),
+	)
+}
+
+func storeForwardCertificates(t *testing.T, ctx context.Context, store storage.Store, eidKey string) (euiccDER, eumDER []byte) {
+	t.Helper()
+	euiccWrapped := certificateWrapper(6, 0x11)
+	eumWrapped := certificateWrapper(5, 0x22)
+	state, err := store.GetEUICCState(ctx, storage.DefaultTenantID, eidKey)
+	if errors.Is(err, storage.ErrNotFound) {
+		state = storage.EUICCState{EID: eidKey}
+		err = nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.EID = eidKey
+	state.EUICCCertificate = marshalTLV(t, euiccWrapped)
+	state.EUMCertificate = marshalTLV(t, eumWrapped)
+	if err := store.SetEUICCState(ctx, storage.DefaultTenantID, state); err != nil {
+		t.Fatal(err)
+	}
+	euiccDER, err = otherSignedCertificate(state.EUICCCertificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eumDER, err = otherSignedCertificate(state.EUMCertificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return euiccDER, eumDER
+}
+
+func assertExpandedOtherSigned(t *testing.T, posted, compact, euiccDER, eumDER []byte) {
+	t.Helper()
+	root, n, err := readRawTLV(posted)
+	if err != nil || n != len(posted) || !root.tag.Equal(tagHandleNotify) {
+		t.Fatalf("ES9+ body = %x, want one BF3D", posted)
+	}
+	pending, err := readRawTLVs(root.value)
+	if err != nil || len(pending) != 1 || !pending[0].tag.Equal(tagSequence) {
+		t.Fatalf("pending notification = %x, want one OtherSignedNotification SEQUENCE", root.value)
+	}
+	fields, err := readRawTLVs(pending[0].value)
+	if err != nil || len(fields) != 4 {
+		t.Fatalf("OtherSignedNotification fields = %d (%x), want metadata, signature, two certificates", len(fields), pending[0].value)
+	}
+	source, n, err := readRawTLV(compact)
+	if err != nil || n != len(compact) {
+		t.Fatal(err)
+	}
+	if source.tag.Equal(tagHandleNotify) || source.tag.Equal(tagNotificationList) {
+		children, err := readRawTLVs(source.value)
+		if err != nil || len(children) != 1 {
+			t.Fatal("compact wrapper")
+		}
+		source = children[0]
+	}
+	compactFields, err := readRawTLVs(source.value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta, signature rawTLV
+	for _, field := range compactFields {
+		switch {
+		case field.tag.Equal(tagNotificationMeta):
+			meta = field
+		case field.tag.Equal(tagSignature):
+			signature = field
+		}
+	}
+	if !bytes.Equal(fields[0].raw, meta.raw) || !bytes.Equal(fields[1].raw, signature.raw) {
+		t.Fatalf("signed fields changed: meta %x vs %x, signature %x vs %x", fields[0].raw, meta.raw, fields[1].raw, signature.raw)
+	}
+	if !bytes.Equal(fields[2].raw, euiccDER) || !bytes.Equal(fields[3].raw, eumDER) {
+		t.Fatalf("certificates = %x %x, want %x %x", fields[2].raw, fields[3].raw, euiccDER, eumDER)
+	}
+	for _, field := range fields {
+		if field.tag.Equal(tagEID) || (field.tag.Equal(tagOctetString) && bytes.Equal(field.value, []byte{0x99})) {
+			t.Fatalf("compact-only field %s leaked into ES9+", field.tag)
+		}
+	}
+}
+
+func longLengthTLV(t *testing.T, tag bertlv.Tag, content []byte) []byte {
+	t.Helper()
+	if len(content) > 255 {
+		t.Fatalf("content length %d does not fit one length octet", len(content))
+	}
+	out := make([]byte, 0, len(tag)+2+len(content))
+	out = append(out, tag...)
+	out = append(out, 0x81, byte(len(content)))
+	return append(out, content...)
 }
 
 func signedDeleteNotification(t *testing.T, eid []byte, sequence int64, address string) *bertlv.TLV {

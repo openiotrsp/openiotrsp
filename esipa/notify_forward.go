@@ -37,6 +37,10 @@ var ErrNotificationLocalAddress = errors.New("esipa: notification address is thi
 // than one already delivered for the same EID and ICCID.
 var ErrNotificationStaleSequence = errors.New("esipa: notification sequence is older than one already forwarded for this profile")
 
+// errMissingNotificationCertificates means a compact other-signed notification
+// cannot be restored to SGP.22 OtherSignedNotification. It is not sent.
+var errMissingNotificationCertificates = errors.New("esipa: compact other signed notification missing eUICC or EUM certificate")
+
 // notificationForward delivers stored pending notifications to an external
 // notification receiver. SGP.32 v1.3 §3.7 step 2b and §5.7.4 require that
 // delivery. The IPA is acknowledged before this work runs. One profile is
@@ -322,7 +326,7 @@ func (f *notificationForward) deliver(key string, notification storage.Notificat
 			return
 		}
 		if !sent {
-			body, err := es9HandleNotificationBody(notification.Payload)
+			body, err := f.es9HandleNotificationBody(ctx, notification)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -543,17 +547,165 @@ func normalizeNotificationHost(value string) string {
 	return strings.ToLower(value)
 }
 
-// es9HandleNotificationBody wraps one stored pending notification as the ES9+
-// HandleNotification SEQUENCE, tag BF3D. The ESipa CHOICE arm tag is not included.
-func es9HandleNotificationBody(pending []byte) ([]byte, error) {
-	tlv, err := parseOneTLV(pending)
+// es9HandleNotificationBody builds the ES9+ HandleNotification body, tag BF3D.
+// The ESipa pendingNotification [0] arm is not included. A compact
+// other-signed notification is expanded to SGP.22 OtherSignedNotification
+// first: NotificationMetadata and the eUICC signature are copied byte for
+// byte, and the eUICC and EUM certificates are appended. The stored payload
+// is not modified.
+func (f *notificationForward) es9HandleNotificationBody(ctx context.Context, notification storage.Notification) ([]byte, error) {
+	root, n, err := readRawTLV(notification.Payload)
 	if err != nil {
 		return nil, err
 	}
-	if tlv.Tag.Equal(tagHandleNotify) {
-		return cloneBytes(pending), nil
+	if n != len(notification.Payload) {
+		return nil, errors.New("esipa: trailing data after notification")
 	}
-	return bertlv.NewChildren(tagHandleNotify, tlv).MarshalBinary()
+	pending, strippedList, err := unwrapPendingNotification(root)
+	if err != nil {
+		return nil, err
+	}
+	if pending.tag.Equal(bertlv.ContextSpecific.Constructed(1)) {
+		expanded, err := f.expandCompactOtherSigned(ctx, notification.EID, pending)
+		if err != nil {
+			return nil, err
+		}
+		return encodeTLV(tagHandleNotify, expanded)
+	}
+	if root.tag.Equal(tagHandleNotify) && !strippedList {
+		return cloneBytes(notification.Payload), nil
+	}
+	return encodeTLV(tagHandleNotify, pending.raw)
+}
+
+// unwrapPendingNotification removes an outer HandleNotification BF3D and an
+// ESipa pendingNotification [0] wrapper when each contains one child.
+func unwrapPendingNotification(root rawTLV) (rawTLV, bool, error) {
+	current := root
+	strippedList := false
+	for current.tag.Equal(tagHandleNotify) || current.tag.Equal(tagNotificationList) {
+		children, err := readRawTLVs(current.value)
+		if err != nil {
+			return rawTLV{}, false, err
+		}
+		if len(children) != 1 {
+			return current, strippedList, nil
+		}
+		if current.tag.Equal(tagNotificationList) {
+			strippedList = true
+		}
+		current = children[0]
+	}
+	return current, strippedList, nil
+}
+
+// expandCompactOtherSigned rebuilds SGP.22 OtherSignedNotification from
+// SGP.32 CompactOtherSignedNotification. BF2F and 5F37 are the original
+// bytes. eidValue and euiccCiPKIdentifierToBeUsed are omitted. Certificates
+// on the IPA message win; the rest come from stored eUICC state.
+func (f *notificationForward) expandCompactOtherSigned(ctx context.Context, eid string, compact rawTLV) ([]byte, error) {
+	children, err := readRawTLVs(compact.value)
+	if err != nil {
+		return nil, err
+	}
+	var meta, signature rawTLV
+	var euicc, eum []byte
+	var sequenceCerts [][]byte
+	for _, child := range children {
+		switch {
+		case child.tag.Equal(tagNotificationMeta):
+			meta = child
+		case child.tag.Equal(tagSignature):
+			signature = child
+		case child.tag.Equal(bertlv.ContextSpecific.Constructed(6)):
+			euicc, err = otherSignedCertificate(child.raw)
+			if err != nil {
+				return nil, err
+			}
+		case child.tag.Equal(bertlv.ContextSpecific.Constructed(5)):
+			eum, err = otherSignedCertificate(child.raw)
+			if err != nil {
+				return nil, err
+			}
+		case child.tag.Equal(tagSequence):
+			sequenceCerts = append(sequenceCerts, child.raw)
+		}
+	}
+	if len(meta.raw) == 0 || len(signature.raw) == 0 {
+		return nil, errors.New("esipa: compact other signed notification is incomplete")
+	}
+	for _, cert := range sequenceCerts {
+		switch {
+		case len(euicc) == 0:
+			euicc = cert
+		case len(eum) == 0:
+			eum = cert
+		}
+	}
+	if len(euicc) == 0 || len(eum) == 0 {
+		storedEUICC, storedEUM, err := f.notificationCertificates(ctx, eid)
+		if err != nil {
+			return nil, err
+		}
+		if len(euicc) == 0 {
+			euicc = storedEUICC
+		}
+		if len(eum) == 0 {
+			eum = storedEUM
+		}
+	}
+	if len(euicc) == 0 || len(eum) == 0 {
+		return nil, errMissingNotificationCertificates
+	}
+	content := make([]byte, 0, len(meta.raw)+len(signature.raw)+len(euicc)+len(eum))
+	content = append(content, meta.raw...)
+	content = append(content, signature.raw...)
+	content = append(content, euicc...)
+	content = append(content, eum...)
+	return encodeTLV(tagSequence, content)
+}
+
+func (f *notificationForward) notificationCertificates(ctx context.Context, eid string) ([]byte, []byte, error) {
+	if f == nil || f.store == nil || eid == "" {
+		return nil, nil, errMissingNotificationCertificates
+	}
+	state, err := f.store.GetEUICCState(ctx, f.tenantID, eid)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return nil, nil, errMissingNotificationCertificates
+		}
+		return nil, nil, err
+	}
+	euicc, euiccErr := otherSignedCertificate(state.EUICCCertificate)
+	eum, eumErr := otherSignedCertificate(state.EUMCertificate)
+	if euiccErr != nil && eumErr != nil {
+		return nil, nil, errMissingNotificationCertificates
+	}
+	return euicc, eum, nil
+}
+
+// otherSignedCertificate returns one SGP.22 Certificate TLV. stored is either
+// that Certificate or an A5/A6 wrapper from eUICC state.
+func otherSignedCertificate(stored []byte) ([]byte, error) {
+	if len(stored) == 0 {
+		return nil, errMissingNotificationCertificates
+	}
+	wrapper, err := parseRelayTLV(stored)
+	if err != nil {
+		return nil, errMissingNotificationCertificates
+	}
+	if wrapper.Tag.Equal(tagSequence) {
+		return wrapper.MarshalBinary()
+	}
+	der, err := protocolasn1.CertificateDERFromTagged(wrapper)
+	if err != nil {
+		return nil, errMissingNotificationCertificates
+	}
+	cert, err := parseRelayTLV(der)
+	if err != nil || !cert.Tag.Equal(tagSequence) {
+		return nil, errMissingNotificationCertificates
+	}
+	return cert.MarshalBinary()
 }
 
 func forwardErrorText(err error) string {

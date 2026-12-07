@@ -111,6 +111,7 @@ func TestRelayConfiguredHandlerPersistsNotificationBeforeRelaySession(t *testing
 	if err := store.RegisterDevice(ctx, storage.DefaultTenantID, storage.Device{EID: eidKey}); err != nil {
 		t.Fatalf("RegisterDevice() error = %v", err)
 	}
+	storeForwardCertificates(t, ctx, store, eidKey)
 	transport := &esipaRecordingTransport{}
 	handler := NewHandler(store, storage.DefaultTenantID)
 	handler.Relay = relay.New(transport)
@@ -157,6 +158,7 @@ func TestRelayConfiguredHandlerPersistsLocalNotificationDuringRelaySession(t *te
 	if err := store.RegisterDevice(ctx, storage.DefaultTenantID, storage.Device{EID: eidKey}); err != nil {
 		t.Fatalf("RegisterDevice() error = %v", err)
 	}
+	storeForwardCertificates(t, ctx, store, eidKey)
 	initRequest := mustRelayHex(t, "bf398110830b6578616d706c652e636f6d8101ff")
 	initResponse := mustRelayHex(t, "bf39058003010203")
 	transport := &esipaRecordingTransport{
