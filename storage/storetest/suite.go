@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/openiotrsp/openiotrsp/storage"
 )
@@ -219,6 +220,82 @@ func testRecords(t *testing.T, store storage.Store) {
 		t.Fatalf("notifications = %#v, want one updated sequence 7 enable notification", notifications)
 	}
 	assertBytes(t, "notification payload", notifications[0].Payload, []byte("notification-updated"))
+
+	if err := store.FinishNotificationForward(ctx, tenantID, storage.NotificationForwardUpdate{
+		EID:            eid,
+		SequenceNumber: 99,
+		Required:       true,
+		Accepted:       true,
+	}); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("FinishNotificationForward(missing) error = %v, want %v", err, storage.ErrNotFound)
+	}
+	if err := store.FinishNotificationForward(ctx, tenantID, storage.NotificationForwardUpdate{
+		EID:            eid,
+		SequenceNumber: 7,
+		Required:       true,
+		Accepted:       true,
+	}); err != nil {
+		t.Fatalf("FinishNotificationForward(accepted) error = %v", err)
+	}
+	if err := store.StoreNotification(ctx, tenantID, storage.Notification{
+		EID:             eid,
+		SequenceNumber:  7,
+		Kind:            "delete",
+		Payload:         []byte("notification-redelivered"),
+		ForwardChecked:  true,
+		ForwardRequired: true,
+	}); err != nil {
+		t.Fatalf("StoreNotification(after accept) error = %v", err)
+	}
+	notifications, err = store.ListNotifications(ctx, tenantID, eid)
+	if err != nil {
+		t.Fatalf("ListNotifications(after accept) error = %v", err)
+	}
+	if len(notifications) != 1 || notifications[0].Kind != "delete" || notifications[0].ForwardedAt == nil || notifications[0].ForwardError != "" {
+		t.Fatalf("accepted notification = %#v, want delete kept accepted", notifications)
+	}
+	assertBytes(t, "accepted notification payload", notifications[0].Payload, []byte("notification-redelivered"))
+	if err := store.StoreNotification(ctx, tenantID, storage.Notification{
+		EID:             eid,
+		SequenceNumber:  8,
+		Kind:            "disable",
+		Payload:         []byte("notification-pending"),
+		ForwardChecked:  true,
+		ForwardRequired: true,
+	}); err != nil {
+		t.Fatalf("StoreNotification(pending forward) error = %v", err)
+	}
+	if err := store.FinishNotificationForward(ctx, tenantID, storage.NotificationForwardUpdate{
+		EID:            eid,
+		SequenceNumber: 8,
+		Required:       true,
+		Error:          "smdp unavailable",
+		NextAttempt:    time.Now().UTC().Add(-time.Second),
+	}); err != nil {
+		t.Fatalf("FinishNotificationForward(failed) error = %v", err)
+	}
+	due, err := store.ListForwardNotifications(ctx, tenantID, 10, 0)
+	if err != nil {
+		t.Fatalf("ListForwardNotifications() error = %v", err)
+	}
+	if len(due) != 1 || due[0].SequenceNumber != 8 || due[0].ForwardAttempts != 1 || due[0].ForwardError != "smdp unavailable" {
+		t.Fatalf("due forwards = %#v, want only sequence 8", due)
+	}
+	if err := store.FinishNotificationForward(ctx, tenantID, storage.NotificationForwardUpdate{
+		EID:            eid,
+		SequenceNumber: 8,
+		Required:       true,
+		Accepted:       true,
+	}); err != nil {
+		t.Fatalf("FinishNotificationForward(retry accepted) error = %v", err)
+	}
+	due, err = store.ListForwardNotifications(ctx, tenantID, 10, 0)
+	if err != nil {
+		t.Fatalf("ListForwardNotifications(after accept) error = %v", err)
+	}
+	if len(due) != 0 {
+		t.Fatalf("due forwards after accept = %#v, want none", due)
+	}
 
 	operation, err := store.EnqueueOperation(ctx, tenantID, storage.OperationRequest{
 		EID:     eid,

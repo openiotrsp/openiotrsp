@@ -90,13 +90,18 @@ func run(logger *slog.Logger) error {
 	handler := esipa.NewHandler(store, storage.DefaultTenantID)
 	handler.EUICCPublicKey = euiccPublicKey
 	handler.AllowUnverifiedEUICCPackageResults = cfg.allowUnverifiedEUICCResults
+	handler.Logger = logger
 	handler.Relay = relaypkg.New(relaypkg.HTTPTransport{})
+	handler.LocalNotificationAddresses = []string{cfg.eimID}
+	handler.Start(ctx)
 	mux.HandleFunc(esipa.GSMAPathASN1, handler.ServeHTTP)
 	mux.HandleFunc(esipa.DefaultPath, handler.ServeHTTP)
 	for _, path := range esipa.DefaultGSMAPaths {
 		mux.HandleFunc(path, handler.ServeGSMAJSON)
 	}
-	mux.Handle("/v1/", api.NewHTTPHandler(store, api.DefaultTenantResolver{}, packageService))
+	apiHandler := api.NewHandler(store, api.DefaultTenantResolver{}, packageService)
+	apiHandler.ForwardNotification = handler.ForwardStoredNotification
+	mux.Handle("/v1/", apiHandler.HTTPHandler())
 	mux.Handle("/healthz", appruntime.HealthHandler("eim-server", started))
 	mux.HandleFunc("/status", statusHandler(ctx, store, cfg.eid))
 

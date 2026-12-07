@@ -151,12 +151,47 @@ type AssociatedEIM struct {
 }
 
 // Notification is an encoded notification emitted by an IPA/eUICC.
+//
+// EID and SequenceNumber are the idempotency key for one eUICC notification.
+// A second store of the same pair updates the payload and does not clear a
+// receiver acceptance already recorded in ForwardedAt.
 type Notification struct {
 	EID            string
 	SequenceNumber int64
 	Kind           string
 	Payload        []byte
 	CreatedAt      time.Time
+	// ForwardChecked is true once the eIM has decided whether this
+	// notification is sent to an external notification receiver.
+	ForwardChecked bool
+	// ForwardRequired is true when notificationAddress names a receiver other
+	// than this eIM. It stays true after the receiver accepts the notification.
+	ForwardRequired bool
+	// ForwardedAt is set when that receiver has accepted the notification.
+	ForwardedAt *time.Time
+	// ForwardError is the latest delivery failure. It is empty after acceptance.
+	ForwardError string
+	// ForwardAttempts counts failed delivery attempts.
+	ForwardAttempts int
+	// NextForwardAt is the earliest time a failed delivery may be tried again.
+	NextForwardAt *time.Time
+}
+
+// NotificationForwardUpdate records classification or one ES9+' delivery attempt
+// for the notification identified by EID and SequenceNumber. An update for a
+// notification the receiver has already accepted leaves that acceptance in place.
+type NotificationForwardUpdate struct {
+	EID            string
+	SequenceNumber int64
+	// Required reports that the notification address is an external receiver.
+	Required bool
+	// Accepted reports that the receiver returned a success response.
+	Accepted bool
+	// Error is the latest delivery failure. Empty when Accepted is true or the
+	// notification is not sent to an external receiver.
+	Error string
+	// NextAttempt is when a failed delivery may run again.
+	NextAttempt time.Time
 }
 
 // Store is the tenant-scoped persistence contract used by protocol logic. Every
@@ -209,6 +244,16 @@ type Store interface {
 	ListAssociatedEIMs(ctx context.Context, tenantID TenantID, eid string) ([]AssociatedEIM, error)
 	StoreNotification(ctx context.Context, tenantID TenantID, notification Notification) error
 	ListNotifications(ctx context.Context, tenantID TenantID, eid string) ([]Notification, error)
+	// ListForwardNotifications returns notifications that are not yet accepted
+	// and are either unclassified or marked for an external receiver. Rows are
+	// oldest first. limit and offset bound the page; a non-positive limit
+	// selects a small default page. The eIM server does not read this list
+	// when it starts.
+	ListForwardNotifications(ctx context.Context, tenantID TenantID, limit, offset int) ([]Notification, error)
+	// FinishNotificationForward records classification or one delivery attempt.
+	// A notification the receiver has already accepted is left unchanged, and
+	// ErrNotFound is returned when no pending row matches.
+	FinishNotificationForward(ctx context.Context, tenantID TenantID, update NotificationForwardUpdate) error
 }
 
 // NormalizeTenantID maps the open source empty tenant path to DefaultTenantID.

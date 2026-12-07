@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"testing"
+	"time"
 
 	"github.com/damonto/euicc-go/bertlv"
 	"github.com/damonto/euicc-go/bertlv/primitive"
@@ -331,24 +332,35 @@ func compactErrorResult() *bertlv.TLV {
 }
 
 func notificationCalls(transport *esipaRecordingTransport) int {
-	n := 0
-	for _, call := range transport.calls {
-		if call.endpoint == relay.EndpointHandleNotification {
-			n++
-		}
-	}
-	return n
+	return len(transport.handleNotificationCalls())
 }
 
 func lastNotification(t *testing.T, transport *esipaRecordingTransport) []byte {
 	t.Helper()
-	for i := len(transport.calls) - 1; i >= 0; i-- {
-		if transport.calls[i].endpoint == relay.EndpointHandleNotification {
-			return transport.calls[i].payload
-		}
+	return lastNotificationCall(t, transport).payload
+}
+
+func lastNotificationCall(t *testing.T, transport *esipaRecordingTransport) esipaTransportCall {
+	t.Helper()
+	calls := transport.handleNotificationCalls()
+	if len(calls) == 0 {
+		t.Fatal("ES9+ HandleNotification was not called")
 	}
-	t.Fatal("ES9+ HandleNotification was not called")
-	return nil
+	return calls[len(calls)-1]
+}
+
+func waitNotificationCalls(t *testing.T, transport *esipaRecordingTransport, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if notificationCalls(transport) >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ES9+ HandleNotification calls = %d, want %d", notificationCalls(transport), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func parseTLV(t *testing.T, payload []byte) *bertlv.TLV {

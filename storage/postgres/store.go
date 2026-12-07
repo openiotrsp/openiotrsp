@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
@@ -750,14 +751,39 @@ func (s *Store) ListAssociatedEIMs(ctx context.Context, tenantID storage.TenantI
 	return items, nil
 }
 
-// StoreNotification stores an encoded device notification.
+// StoreNotification stores an encoded device notification. A repeat of the same
+// EID and sequence number updates the payload and keeps a recorded acceptance.
+// It does not mark an existing row for delivery when that row was stored as
+// not forwarded.
 func (s *Store) StoreNotification(ctx context.Context, tenantID storage.TenantID, notification storage.Notification) error {
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO notifications (tenant_id, eid, sequence_number, kind, payload)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO notifications (
+			tenant_id, eid, sequence_number, kind, payload,
+			forward_required, forward_checked, forwarded_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (tenant_id, eid, sequence_number)
-		DO UPDATE SET kind = EXCLUDED.kind, payload = EXCLUDED.payload
-	`, tenantString(tenantID), notification.EID, notification.SequenceNumber, notification.Kind, notification.Payload)
+		DO UPDATE SET
+			kind = EXCLUDED.kind,
+			payload = EXCLUDED.payload,
+			forward_checked = notifications.forward_checked OR EXCLUDED.forward_checked,
+			forward_required = CASE
+				WHEN notifications.forwarded_at IS NOT NULL THEN notifications.forward_required
+				WHEN EXCLUDED.forwarded_at IS NOT NULL THEN EXCLUDED.forward_required
+				ELSE notifications.forward_required
+			END,
+			forwarded_at = COALESCE(notifications.forwarded_at, EXCLUDED.forwarded_at),
+			forward_error = CASE
+				WHEN notifications.forwarded_at IS NOT NULL THEN notifications.forward_error
+				WHEN EXCLUDED.forwarded_at IS NOT NULL THEN ''
+				ELSE notifications.forward_error
+			END,
+			next_forward_at = CASE
+				WHEN notifications.forwarded_at IS NOT NULL THEN notifications.next_forward_at
+				WHEN EXCLUDED.forwarded_at IS NOT NULL THEN NULL
+				ELSE notifications.next_forward_at
+			END
+	`, tenantString(tenantID), notification.EID, notification.SequenceNumber, notification.Kind, notification.Payload, notification.ForwardRequired, notification.ForwardChecked, notification.ForwardedAt)
 	if isForeignKeyViolation(err) {
 		return storage.ErrNotFound
 	}
@@ -767,7 +793,9 @@ func (s *Store) StoreNotification(ctx context.Context, tenantID storage.TenantID
 // ListNotifications reads stored notifications for one eUICC in sequence order.
 func (s *Store) ListNotifications(ctx context.Context, tenantID storage.TenantID, eid string) ([]storage.Notification, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT eid, sequence_number, kind, payload, created_at
+		SELECT eid, sequence_number, kind, payload, created_at,
+			forward_required, forward_checked, forwarded_at, forward_error,
+			forward_attempts, next_forward_at
 		FROM notifications
 		WHERE tenant_id = $1 AND eid = $2
 		ORDER BY sequence_number
@@ -779,17 +807,11 @@ func (s *Store) ListNotifications(ctx context.Context, tenantID storage.TenantID
 
 	items := make([]storage.Notification, 0)
 	for rows.Next() {
-		var notification storage.Notification
-		if err := rows.Scan(
-			&notification.EID,
-			&notification.SequenceNumber,
-			&notification.Kind,
-			&notification.Payload,
-			&notification.CreatedAt,
-		); err != nil {
+		notification, err := scanNotification(rows)
+		if err != nil {
 			return nil, err
 		}
-		items = append(items, cloneNotification(notification))
+		items = append(items, notification)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -809,6 +831,95 @@ func (s *Store) ListNotifications(ctx context.Context, tenantID storage.TenantID
 		}
 	}
 	return items, nil
+}
+
+// ListForwardNotifications returns notifications that still need classification
+// or an external delivery attempt.
+func (s *Store) ListForwardNotifications(ctx context.Context, tenantID storage.TenantID, limit, offset int) ([]storage.Notification, error) {
+	if limit <= 0 {
+		limit = 64
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT eid, sequence_number, kind, payload, created_at,
+			forward_required, forward_checked, forwarded_at, forward_error,
+			forward_attempts, next_forward_at
+		FROM notifications
+		WHERE tenant_id = $1
+			AND forwarded_at IS NULL
+			AND (forward_required OR NOT forward_checked)
+		ORDER BY created_at, eid, sequence_number
+		LIMIT $2 OFFSET $3
+	`, tenantString(tenantID), limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]storage.Notification, 0)
+	for rows.Next() {
+		notification, err := scanNotification(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, notification)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// FinishNotificationForward records classification or one delivery attempt.
+func (s *Store) FinishNotificationForward(ctx context.Context, tenantID storage.TenantID, update storage.NotificationForwardUpdate) error {
+	var next *time.Time
+	if !update.NextAttempt.IsZero() {
+		value := update.NextAttempt.UTC()
+		next = &value
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE notifications SET
+			forward_checked = true,
+			forward_required = $4,
+			forwarded_at = CASE WHEN $5 THEN now() ELSE forwarded_at END,
+			forward_error = CASE WHEN $5 THEN '' ELSE $6 END,
+			forward_attempts = CASE
+				WHEN $6 <> '' AND NOT $5 THEN forward_attempts + 1
+				ELSE forward_attempts
+			END,
+			next_forward_at = CASE WHEN $5 THEN NULL::timestamptz ELSE $7::timestamptz END
+		WHERE tenant_id = $1 AND eid = $2 AND sequence_number = $3
+			AND forwarded_at IS NULL
+	`, tenantString(tenantID), update.EID, update.SequenceNumber, update.Required, update.Accepted, update.Error, next)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return storage.ErrNotFound
+	}
+	return nil
+}
+
+func scanNotification(scanner interface{ Scan(dest ...any) error }) (storage.Notification, error) {
+	var notification storage.Notification
+	if err := scanner.Scan(
+		&notification.EID,
+		&notification.SequenceNumber,
+		&notification.Kind,
+		&notification.Payload,
+		&notification.CreatedAt,
+		&notification.ForwardRequired,
+		&notification.ForwardChecked,
+		&notification.ForwardedAt,
+		&notification.ForwardError,
+		&notification.ForwardAttempts,
+		&notification.NextForwardAt,
+	); err != nil {
+		return storage.Notification{}, err
+	}
+	return cloneNotification(notification), nil
 }
 
 func rollback(ctx context.Context, tx pgx.Tx) {
@@ -875,7 +986,17 @@ func cloneEUICCState(state storage.EUICCState) storage.EUICCState {
 
 func cloneNotification(notification storage.Notification) storage.Notification {
 	notification.Payload = cloneBytes(notification.Payload)
+	notification.ForwardedAt = cloneTime(notification.ForwardedAt)
+	notification.NextForwardAt = cloneTime(notification.NextForwardAt)
 	return notification
+}
+
+func cloneTime(value *time.Time) *time.Time {
+	if value == nil {
+		return nil
+	}
+	copied := value.UTC()
+	return &copied
 }
 
 func cloneBytes(value []byte) []byte {

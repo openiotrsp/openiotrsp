@@ -84,6 +84,24 @@ An IPA with `minimizeEsipaBytes` may then send compact `AuthenticateClient`, `Ge
 
 An accepted ES9+ `HandleNotification` of that installation result closes the profile-download-trigger that started the download. `InitiateAuthentication` stores that trigger's `eimTransactionId` on the in-memory download session, and only that id is matched: another pending trigger for the same eUICC stays pending. After the SM-DP+ accepts the notification, the eIM records a `ProfileDownloadTriggerResult` (BF54) with the remembered `eimTransactionId` and the BF37 that was forwarded. The BF54 is not sent to the IPA. The IPA still receives the empty 204 from SGP.32 v1.3 §3.2.3.2 step 23. A success final result marks the operation done, and an error final result marks it failed, so the next `GetEimPackage` is `noEimPackageAvailable`. The operation stays pending, and the IPA does not receive 204, when the compact form cannot be rebuilt, the SM-DP+ transaction has no download session, or the SM-DP+ rejects the notification. An `OtherSignedNotification` is forwarded and does not close the trigger. A session with no remembered `eimTransactionId` still forwards its installation result and writes no operation. A BF54 inside `HandleNotification` stays on the local path. No profile row is added from this result.
 
+### Indirect notifications other than installation results
+
+SGP.32 v1.3 §3.7 step 2b and §5.7.4: an IPA with no direct path to the SM-DP+ delivers each pending notification to the eIM, either as `ESipa.HandleNotification` or in a `notificationList` inside `ProvideEimPackageResult`. The eIM stores it and acknowledges the IPA before calling ES9+'. `HandleNotification`. The ES9+ body is BF3D containing that pending notification, without the ESipa `pendingNotification` `[0]` arm. The ASN.1 binding still posts that BF3D to `/gsma/rsp2/asn1` inside `RemoteProfileProvisioningRequest`, the same hop as an installation result.
+
+A notification with an empty address, or an address equal to this eIM's id (`OPENIOTRSP_EIM_ID`, compared without case or a trailing dot), stays in the store. Profile installation results for an in-progress indirect download stay on the synchronous path above: rebuild a compact result, relay, then record BF54. Once the SM-DP+ accepts that result, its sequence is stored with `forwardedAt` already set. That row is not sent again.
+
+For one EID and ICCID, notifications are sent in sequence-number order. A sequence number lower than one already accepted for that profile, including an installation result relayed during the download, is stored and not sent. The ICCID is the optional `Iccid` in `NotificationMetadata` (tag `5A`, ten octets). A notification with no ICCID is ordered only with other notifications that also have none.
+
+A transport failure or an HTTP 5xx is kept on the notification as `forwardError` and retried with backoff, up to eight attempts. A DNS failure or an HTTP 4xx stops immediately and is logged. The IPA has already been acknowledged; neither failure changes that response. Acceptance is `forwardedAt`, keyed by EID and sequence number, so a redelivery is not sent again. `GET /v1/devices/{eid}/notifications` returns both fields.
+
+Notifications already stored when this behavior is installed are marked not forwarded. The server does not send them on startup, and a later copy of the same notification from the IPA does not send them either. Sending one stored notification is explicit:
+
+```bash
+curl -X POST http://localhost:8080/v1/devices/{eid}/notifications/{sequence}/forward
+```
+
+The response is `202` with `"status": "queued"` when a delivery was armed, or `200` with `"status": "forwarded"` when that sequence was already accepted. A sequence older than one already delivered for the same profile is `409`. After the upgrade, a profile that is still installed has to be deleted on that eUICC again so the new delete is the notification that is forwarded. Forwarding an older delete for a profile the SM-DP+ still considers installed tells the SM-DP+ the profile is gone.
+
 A GetBoundProfilePackage body larger than 1024 bytes is served as CoAP Block2. The body is cached for one minute after the last block that was actually served, per remote address and path. A card that keeps requesting blocks still receives the next slice when that request is more than a minute after the first block. A transfer that goes quiet for a minute is dropped, and a later empty Block2 request is CoAP 4.00. That miss is not decoded as a new ESipa message. A response that fits in one block is one 2.05 and is not cached. A Block2 number past the end of the payload is 4.00. The cached bytes are the response body unchanged. `ListenAndServeCoAPDTLS` leaves go-coap block-wise transfer off.
 
 ### eUICC Package Result signatures (`euiccSignEPR` / `euiccSignEPE`)

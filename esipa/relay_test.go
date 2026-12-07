@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/damonto/euicc-go/bertlv"
@@ -132,8 +133,10 @@ func TestRelayConfiguredHandlerPersistsNotificationBeforeRelaySession(t *testing
 		body, _ := io.ReadAll(response.Body)
 		t.Fatalf("response = %s body %x, want 204", response.Status, body)
 	}
-	if len(transport.calls) != 0 {
-		t.Fatalf("relay calls = %#v, want direct notification persistence before relay session", transport.calls)
+	waitNotificationCalls(t, transport, 1)
+	posted := lastNotificationCall(t, transport)
+	if posted.address != "notification.openiotrsp.local" {
+		t.Fatalf("SM-DP+ address = %q, want the notification address", posted.address)
 	}
 	notifications, err := store.ListNotifications(ctx, storage.DefaultTenantID, eidKey)
 	if err != nil {
@@ -187,8 +190,10 @@ func TestRelayConfiguredHandlerPersistsLocalNotificationDuringRelaySession(t *te
 		body, _ := io.ReadAll(response.Body)
 		t.Fatalf("response = %s body %x, want 204", response.Status, body)
 	}
-	if len(transport.calls) != 0 {
-		t.Fatalf("relay calls = %#v, want local notification persistence during relay session", transport.calls)
+	waitNotificationCalls(t, transport, 1)
+	posted := lastNotificationCall(t, transport)
+	if posted.address != "notification.openiotrsp.local" {
+		t.Fatalf("SM-DP+ address = %q, want the notification address rather than the download session", posted.address)
 	}
 	notifications, err := store.ListNotifications(ctx, storage.DefaultTenantID, eidKey)
 	if err != nil {
@@ -200,9 +205,13 @@ func TestRelayConfiguredHandlerPersistsLocalNotificationDuringRelaySession(t *te
 }
 
 type esipaRecordingTransport struct {
+	mu        sync.Mutex
 	responses map[relay.Endpoint]relay.Response
 	calls     []esipaTransportCall
 	fail      map[relay.Endpoint]error
+	// hook runs before the call is recorded. A non-nil error is returned to the
+	// relay after the call is recorded. A nil hook keeps the map-based behavior.
+	hook func(context.Context, relay.Endpoint) error
 }
 
 type esipaTransportCall struct {
@@ -211,16 +220,50 @@ type esipaTransportCall struct {
 	payload  []byte
 }
 
-func (t *esipaRecordingTransport) Post(_ context.Context, smdpAddress string, endpoint relay.Endpoint, payload []byte) (relay.Response, error) {
+func (t *esipaRecordingTransport) Post(ctx context.Context, smdpAddress string, endpoint relay.Endpoint, payload []byte) (relay.Response, error) {
+	if t.hook != nil {
+		if err := t.hook(ctx, endpoint); err != nil {
+			t.record(smdpAddress, endpoint, payload)
+			return relay.Response{}, err
+		}
+	}
+	t.record(smdpAddress, endpoint, payload)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.fail[endpoint]; err != nil {
+		return relay.Response{}, err
+	}
+	if t.responses == nil {
+		return relay.Response{}, nil
+	}
+	return t.responses[endpoint], nil
+}
+
+func (t *esipaRecordingTransport) record(smdpAddress string, endpoint relay.Endpoint, payload []byte) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.calls = append(t.calls, esipaTransportCall{
 		address:  smdpAddress,
 		endpoint: endpoint,
 		payload:  cloneBytes(payload),
 	})
-	if err := t.fail[endpoint]; err != nil {
-		return relay.Response{}, err
+}
+
+func (t *esipaRecordingTransport) handleNotificationCalls() []esipaTransportCall {
+	if t == nil {
+		return nil
 	}
-	return t.responses[endpoint], nil
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]esipaTransportCall, 0)
+	for _, call := range t.calls {
+		if call.endpoint != relay.EndpointHandleNotification {
+			continue
+		}
+		call.payload = cloneBytes(call.payload)
+		out = append(out, call)
+	}
+	return out
 }
 
 func mustRelayHex(t *testing.T, value string) []byte {

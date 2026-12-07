@@ -89,6 +89,15 @@ implementations can be substituted:
   does not own would risk altering signature input bytes; the eIM adapts the
   unsigned outer transport envelope (including stripping ESipa-only InitAuth
   metadata such as `eimTransactionId` before the SM-DP+ hop).
+- A pending notification other than an in-progress profile installation
+  result is stored, the IPA is acknowledged, and the notification is then
+  sent to its `notificationAddress` as an ES9+ BF3D SEQUENCE around the stored
+  pending notification. A notification addressed to this eIM is not sent.
+  For one profile, delivery follows sequence-number order, and a sequence
+  older than one already accepted is not sent. Acceptance is remembered by
+  EID and sequence number. DNS failures and HTTP 4xx stop; other failures
+  are retried a bounded number of times. Rows stored before this delivery
+  existed are not sent unless an operator forwards that one notification.
 - All cryptographic primitives come from the Go standard library
   (`crypto/ecdsa`, `crypto/x509`, and friends). The project implements no
   cryptography of its own.

@@ -53,7 +53,7 @@ type scenarioObservation struct {
 }
 
 func handleUnverified(ctx context.Context, store storage.Store, tenantID storage.TenantID, request Request) (Response, error) {
-	return handle(ctx, store, tenantID, request, nil, true, nil, nil)
+	return handle(ctx, store, tenantID, request, nil, true, nil, nil, nil)
 }
 
 func TestSGP33ESipaTransportParity(t *testing.T) {
@@ -1492,7 +1492,7 @@ func TestUnknownEimPackageResultFailsClosed(t *testing.T) {
 		t.Fatalf("RegisterDevice() error = %v", err)
 	}
 
-	_, _, err := recordEimPackageResult(ctx, store, storage.DefaultTenantID, eidKey, bertlv.NewChildren(bertlv.ContextSpecific.Constructed(99)), nil, true, nil)
+	_, _, err := recordEimPackageResult(ctx, store, storage.DefaultTenantID, eidKey, bertlv.NewChildren(bertlv.ContextSpecific.Constructed(99)), nil, true, nil, nil)
 	if err == nil {
 		t.Fatal("recordEimPackageResult() succeeded for unknown result tag, want rejection")
 	}

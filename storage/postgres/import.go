@@ -209,8 +209,10 @@ func importNotification(ctx context.Context, tx pgx.Tx, tenantID storage.TenantI
 		return err
 	}
 	_, err = tx.Exec(ctx, `
-		INSERT INTO notifications (id, tenant_id, eid, sequence_number, kind, payload, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO notifications (
+			id, tenant_id, eid, sequence_number, kind, payload, created_at, forward_checked
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, true)
 		ON CONFLICT (tenant_id, eid, sequence_number)
 		DO UPDATE SET id = EXCLUDED.id,
 			kind = EXCLUDED.kind,

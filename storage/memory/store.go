@@ -5,6 +5,7 @@ package memory
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 
@@ -654,9 +655,113 @@ func (s *Store) StoreNotification(ctx context.Context, tenantID storage.TenantID
 	key := notificationKey{tenantID: tenantID, eid: notification.EID, sequenceNumber: notification.SequenceNumber}
 	if existing, ok := s.notifications[key]; ok {
 		notification.CreatedAt = existing.CreatedAt
+		if existing.ForwardedAt != nil {
+			notification.ForwardChecked = true
+			notification.ForwardRequired = existing.ForwardRequired
+			notification.ForwardedAt = cloneTime(existing.ForwardedAt)
+			notification.ForwardError = existing.ForwardError
+			notification.ForwardAttempts = existing.ForwardAttempts
+			notification.NextForwardAt = cloneTime(existing.NextForwardAt)
+		} else if notification.ForwardedAt != nil {
+			// A relayed installation result can land on a row that was stored
+			// first. Acceptance wins, and a later store does not clear it.
+			notification.ForwardChecked = true
+			notification.ForwardError = ""
+			notification.ForwardAttempts = existing.ForwardAttempts
+			notification.NextForwardAt = nil
+		} else {
+			// Keep the original forward decision. A redelivery must not arm a
+			// row that was stored as not forwarded, including rows from before
+			// forwarding existed.
+			notification.ForwardError = existing.ForwardError
+			notification.ForwardAttempts = existing.ForwardAttempts
+			notification.NextForwardAt = cloneTime(existing.NextForwardAt)
+			notification.ForwardChecked = notification.ForwardChecked || existing.ForwardChecked
+			notification.ForwardRequired = existing.ForwardRequired
+		}
 	}
 	if notification.CreatedAt.IsZero() {
 		notification.CreatedAt = time.Now().UTC()
+	}
+	s.notifications[key] = cloneNotification(notification)
+	return nil
+}
+
+// ListForwardNotifications returns notifications that still need classification
+// or an external delivery attempt.
+func (s *Store) ListForwardNotifications(ctx context.Context, tenantID storage.TenantID, limit, offset int) ([]storage.Notification, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	limit, offset = forwardPage(limit, offset)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tenantID = storage.NormalizeTenantID(tenantID)
+	items := make([]storage.Notification, 0)
+	for key, notification := range s.notifications {
+		if key.tenantID != tenantID || notification.ForwardedAt != nil {
+			continue
+		}
+		if notification.ForwardChecked && !notification.ForwardRequired {
+			continue
+		}
+		items = append(items, cloneNotification(notification))
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].CreatedAt.Equal(items[j].CreatedAt) {
+			return items[i].CreatedAt.Before(items[j].CreatedAt)
+		}
+		if items[i].EID != items[j].EID {
+			return items[i].EID < items[j].EID
+		}
+		return items[i].SequenceNumber < items[j].SequenceNumber
+	})
+	if offset >= len(items) {
+		return []storage.Notification{}, nil
+	}
+	items = items[offset:]
+	if len(items) > limit {
+		items = items[:limit]
+	}
+	return items, nil
+}
+
+// FinishNotificationForward records classification or one delivery attempt.
+func (s *Store) FinishNotificationForward(ctx context.Context, tenantID storage.TenantID, update storage.NotificationForwardUpdate) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := notificationKey{
+		tenantID:       storage.NormalizeTenantID(tenantID),
+		eid:            update.EID,
+		sequenceNumber: update.SequenceNumber,
+	}
+	notification, ok := s.notifications[key]
+	if !ok || notification.ForwardedAt != nil {
+		return storage.ErrNotFound
+	}
+	notification.ForwardChecked = true
+	notification.ForwardRequired = update.Required
+	if update.Accepted {
+		now := time.Now().UTC()
+		notification.ForwardedAt = &now
+		notification.ForwardError = ""
+		notification.NextForwardAt = nil
+	} else {
+		notification.ForwardError = update.Error
+		if update.Error != "" {
+			notification.ForwardAttempts++
+		}
+		if update.NextAttempt.IsZero() {
+			notification.NextForwardAt = nil
+		} else {
+			next := update.NextAttempt.UTC()
+			notification.NextForwardAt = &next
+		}
 	}
 	s.notifications[key] = cloneNotification(notification)
 	return nil
@@ -779,7 +884,27 @@ func cloneEUICCState(state storage.EUICCState) storage.EUICCState {
 
 func cloneNotification(notification storage.Notification) storage.Notification {
 	notification.Payload = cloneBytes(notification.Payload)
+	notification.ForwardedAt = cloneTime(notification.ForwardedAt)
+	notification.NextForwardAt = cloneTime(notification.NextForwardAt)
 	return notification
+}
+
+func cloneTime(value *time.Time) *time.Time {
+	if value == nil {
+		return nil
+	}
+	copied := value.UTC()
+	return &copied
+}
+
+func forwardPage(limit, offset int) (int, int) {
+	if limit <= 0 {
+		limit = 64
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	return limit, offset
 }
 
 func cloneBytes(value []byte) []byte {
