@@ -4,9 +4,11 @@ package storetest
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/openiotrsp/openiotrsp/storage"
@@ -29,6 +31,8 @@ func Run(t *testing.T, factory Factory) {
 		{"operation queue polling", testOperationQueuePolling},
 		{"completed operation is not reopened", testCompletedOperationIsNotReopened},
 		{"concurrent queue safety", testConcurrentQueueSafety},
+		{"signed package counter follows queue order", testSignedPackageCounterFollowsQueueOrder},
+		{"signed package sign failure releases counter", testSignedPackageSignFailureReleasesCounter},
 	}
 
 	for _, test := range tests {
@@ -567,6 +571,194 @@ func testCompletedOperationIsNotReopened(t *testing.T, store storage.Store) {
 	if failed.Status != storage.OperationFailed {
 		t.Fatalf("pending operation status = %q, want failed", failed.Status)
 	}
+}
+
+func testSignedPackageCounterFollowsQueueOrder(t *testing.T, store storage.Store) {
+	ctx := context.Background()
+	tenantID := storage.DefaultTenantID
+	eid := uniqueEID(t, "signed-order")
+	const operationCount = 20
+
+	if err := store.RegisterDevice(ctx, tenantID, storage.Device{EID: eid}); err != nil {
+		t.Fatalf("RegisterDevice() error = %v", err)
+	}
+
+	errs := make(chan error, operationCount)
+	var wg sync.WaitGroup
+	wg.Add(operationCount)
+	for range operationCount {
+		go func() {
+			defer wg.Done()
+			if _, err := store.EnqueueSignedPackage(ctx, tenantID, eid, func(counter int64) ([]byte, error) {
+				return signedCounterPayload(counter), nil
+			}); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fetched, err := store.FetchPendingOperations(ctx, tenantID, eid, operationCount)
+	if err != nil {
+		t.Fatalf("FetchPendingOperations() error = %v", err)
+	}
+	if len(fetched) != operationCount {
+		t.Fatalf("fetched %d operations, want %d", len(fetched), operationCount)
+	}
+	var previousSequence int64
+	for index, operation := range fetched {
+		if operation.Kind != storage.OperationEuiccPackage {
+			t.Fatalf("operation %d kind = %q, want %q", index, operation.Kind, storage.OperationEuiccPackage)
+		}
+		counter := payloadCounter(t, operation.Payload)
+		want := int64(index + 1)
+		if counter != want {
+			t.Fatalf("sequence %d counter = %d, want %d", operation.SequenceNumber, counter, want)
+		}
+		if index > 0 && operation.SequenceNumber <= previousSequence {
+			t.Fatalf("sequence %d does not follow %d", operation.SequenceNumber, previousSequence)
+		}
+		previousSequence = operation.SequenceNumber
+	}
+}
+
+func testSignedPackageSignFailureReleasesCounter(t *testing.T, store storage.Store) {
+	ctx := context.Background()
+	tenantID := storage.DefaultTenantID
+	eid := uniqueEID(t, "signed-rollback")
+	signErr := errors.New("sign failed")
+
+	if err := store.RegisterDevice(ctx, tenantID, storage.Device{EID: eid}); err != nil {
+		t.Fatalf("RegisterDevice() error = %v", err)
+	}
+
+	called := false
+	if _, err := store.EnqueueSignedPackage(ctx, tenantID, eid+"-missing", func(int64) ([]byte, error) {
+		called = true
+		return nil, nil
+	}); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("EnqueueSignedPackage(missing) error = %v, want %v", err, storage.ErrNotFound)
+	}
+	if called {
+		t.Fatal("sign was called for a missing device")
+	}
+
+	if _, err := store.EnqueueSignedPackage(ctx, tenantID, eid, func(counter int64) ([]byte, error) {
+		if counter != 1 {
+			return nil, fmt.Errorf("first counter = %d, want 1", counter)
+		}
+		return signedCounterPayload(counter), nil
+	}); err != nil {
+		t.Fatalf("EnqueueSignedPackage(first) error = %v", err)
+	}
+
+	failedCounter := int64(0)
+	if _, err := store.EnqueueSignedPackage(ctx, tenantID, eid, func(counter int64) ([]byte, error) {
+		failedCounter = counter
+		return nil, signErr
+	}); !errors.Is(err, signErr) {
+		t.Fatalf("EnqueueSignedPackage(sign error) error = %v, want %v", err, signErr)
+	}
+	if failedCounter != 2 {
+		t.Fatalf("failed sign counter = %d, want 2", failedCounter)
+	}
+
+	if _, err := store.EnqueueSignedPackage(ctx, tenantID, eid, func(counter int64) ([]byte, error) {
+		if counter != 2 {
+			return nil, fmt.Errorf("reused counter = %d, want 2", counter)
+		}
+		return signedCounterPayload(counter), nil
+	}); err != nil {
+		t.Fatalf("EnqueueSignedPackage(after failure) error = %v", err)
+	}
+
+	fetched, err := store.FetchPendingOperations(ctx, tenantID, eid, 10)
+	if err != nil {
+		t.Fatalf("FetchPendingOperations() error = %v", err)
+	}
+	if len(fetched) != 2 {
+		t.Fatalf("fetched %d operations, want 2", len(fetched))
+	}
+	for index, operation := range fetched {
+		counter := payloadCounter(t, operation.Payload)
+		want := int64(index + 1)
+		if counter != want {
+			t.Fatalf("sequence %d counter = %d, want %d", operation.SequenceNumber, counter, want)
+		}
+	}
+
+	const operationCount = 20
+	concurrentEID := eid + "-concurrent"
+	if err := store.RegisterDevice(ctx, tenantID, storage.Device{EID: concurrentEID}); err != nil {
+		t.Fatalf("RegisterDevice(concurrent) error = %v", err)
+	}
+	var failOnce atomic.Bool
+	var failures atomic.Int32
+	errs := make(chan error, operationCount)
+	var wg sync.WaitGroup
+	wg.Add(operationCount)
+	for range operationCount {
+		go func() {
+			defer wg.Done()
+			_, err := store.EnqueueSignedPackage(ctx, tenantID, concurrentEID, func(counter int64) ([]byte, error) {
+				if failOnce.CompareAndSwap(false, true) {
+					return nil, signErr
+				}
+				return signedCounterPayload(counter), nil
+			})
+			if err != nil {
+				if !errors.Is(err, signErr) {
+					errs <- err
+					return
+				}
+				failures.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if failures.Load() != 1 {
+		t.Fatalf("sign failures = %d, want 1", failures.Load())
+	}
+	concurrentFetched, err := store.FetchPendingOperations(ctx, tenantID, concurrentEID, operationCount)
+	if err != nil {
+		t.Fatalf("FetchPendingOperations(concurrent) error = %v", err)
+	}
+	if len(concurrentFetched) != operationCount-1 {
+		t.Fatalf("fetched %d operations, want %d", len(concurrentFetched), operationCount-1)
+	}
+	for index, operation := range concurrentFetched {
+		counter := payloadCounter(t, operation.Payload)
+		want := int64(index + 1)
+		if counter != want {
+			t.Fatalf("concurrent sequence %d counter = %d, want %d", operation.SequenceNumber, counter, want)
+		}
+	}
+}
+
+func signedCounterPayload(counter int64) []byte {
+	payload := make([]byte, 8)
+	binary.BigEndian.PutUint64(payload, uint64(counter))
+	return payload
+}
+
+func payloadCounter(t *testing.T, payload []byte) int64 {
+	t.Helper()
+	if len(payload) != 8 {
+		t.Fatalf("payload length = %d, want 8", len(payload))
+	}
+	return int64(binary.BigEndian.Uint64(payload))
 }
 
 func uniqueEID(t testing.TB, suffix string) string {

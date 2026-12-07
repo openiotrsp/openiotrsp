@@ -4,6 +4,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -259,6 +260,51 @@ func (s *Store) EnqueueOperation(ctx context.Context, tenantID storage.TenantID,
 	}
 	s.nextOperationID++
 	device.nextSequence++
+	s.devices[key] = device
+	s.operations[operation.ID] = memoryOperation{tenantID: key.tenantID, operation: operation}
+	return cloneOperation(operation), nil
+}
+
+// EnqueueSignedPackage allocates the next package counter and sequence number,
+// calls sign, and queues the payload before releasing the store mutex. A sign
+// error leaves the package counter and sequence number unchanged.
+func (s *Store) EnqueueSignedPackage(ctx context.Context, tenantID storage.TenantID, eid string, sign func(counter int64) ([]byte, error)) (storage.Operation, error) {
+	if err := ctx.Err(); err != nil {
+		return storage.Operation{}, err
+	}
+	if sign == nil {
+		return storage.Operation{}, errors.New("storage: nil sign function")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := newDeviceKey(tenantID, eid)
+	device, ok := s.devices[key]
+	if !ok {
+		return storage.Operation{}, storage.ErrNotFound
+	}
+	payload, err := sign(device.nextEUICCPackageCounter)
+	if err != nil {
+		return storage.Operation{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return storage.Operation{}, err
+	}
+
+	now := time.Now().UTC()
+	operation := storage.Operation{
+		ID:             s.nextOperationID,
+		EID:            eid,
+		SequenceNumber: device.nextSequence,
+		Kind:           storage.OperationEuiccPackage,
+		Payload:        cloneBytes(payload),
+		Status:         storage.OperationPending,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	s.nextOperationID++
+	device.nextSequence++
+	device.nextEUICCPackageCounter++
 	s.devices[key] = device
 	s.operations[operation.ID] = memoryOperation{tenantID: key.tenantID, operation: operation}
 	return cloneOperation(operation), nil

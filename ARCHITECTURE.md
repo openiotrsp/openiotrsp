@@ -50,6 +50,14 @@ provided: an in-memory store (`storage/memory`) and a Postgres store
 (`storage/postgres`, with schema migrations in `migrations/`). A shared
 conformance suite (`storage/storetest`) keeps the implementations equivalent.
 
+A signed eUICC package takes its counter and its queue sequence together.
+`EnqueueSignedPackage` locks the device, allocates the next counter, signs,
+and inserts the operation before releasing that lock. The IPA is served in
+sequence order, and the eUICC rejects a counter that is not strictly greater
+than the last one it accepted, so a later counter must not become visible
+while an earlier one is still being signed. A failed signature leaves the
+counter unchanged.
+
 ### Northbound API
 
 The `api` package serves an HTTP API for operating the fleet: registering

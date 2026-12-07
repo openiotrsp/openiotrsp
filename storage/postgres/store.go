@@ -294,6 +294,78 @@ func (s *Store) EnqueueOperation(ctx context.Context, tenantID storage.TenantID,
 	return cloneOperation(operation), nil
 }
 
+// EnqueueSignedPackage locks the device row, allocates the next package counter,
+// calls sign, and queues the payload before releasing the lock. A sign error
+// rolls the transaction back, so the counter is not consumed.
+func (s *Store) EnqueueSignedPackage(ctx context.Context, tenantID storage.TenantID, eid string, sign func(counter int64) ([]byte, error)) (storage.Operation, error) {
+	if sign == nil {
+		return storage.Operation{}, errors.New("storage: nil sign function")
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return storage.Operation{}, err
+	}
+	defer rollback(ctx, tx)
+
+	tenant := tenantString(tenantID)
+	var counter int64
+	var sequenceNumber int64
+	err = tx.QueryRow(ctx, `
+		SELECT next_euicc_package_counter, next_sequence_number
+		FROM devices
+		WHERE tenant_id = $1 AND eid = $2
+		FOR UPDATE
+	`, tenant, eid).Scan(&counter, &sequenceNumber)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return storage.Operation{}, storage.ErrNotFound
+	}
+	if err != nil {
+		return storage.Operation{}, err
+	}
+
+	payload, err := sign(counter)
+	if err != nil {
+		return storage.Operation{}, err
+	}
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE devices
+		SET next_euicc_package_counter = next_euicc_package_counter + 1,
+			next_sequence_number = next_sequence_number + 1,
+			updated_at = now()
+		WHERE tenant_id = $1 AND eid = $2
+	`, tenant, eid)
+	if err != nil {
+		return storage.Operation{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return storage.Operation{}, storage.ErrNotFound
+	}
+
+	var operation storage.Operation
+	err = tx.QueryRow(ctx, `
+		INSERT INTO operations (tenant_id, eid, sequence_number, kind, payload, status)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING id, eid, sequence_number, kind, payload, status, created_at, updated_at
+	`, tenant, eid, sequenceNumber, string(storage.OperationEuiccPackage), payload, string(storage.OperationPending)).Scan(
+		&operation.ID,
+		&operation.EID,
+		&operation.SequenceNumber,
+		&operation.Kind,
+		&operation.Payload,
+		&operation.Status,
+		&operation.CreatedAt,
+		&operation.UpdatedAt,
+	)
+	if err != nil {
+		return storage.Operation{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return storage.Operation{}, err
+	}
+	return cloneOperation(operation), nil
+}
+
 // GetOperation reads one queued operation by id.
 func (s *Store) GetOperation(ctx context.Context, tenantID storage.TenantID, operationID int64) (storage.Operation, error) {
 	var operation storage.Operation

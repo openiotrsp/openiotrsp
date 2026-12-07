@@ -25,6 +25,16 @@ type Service struct {
 	Signer signing.Signer
 	EimID  string
 	Logger *slog.Logger
+	// SignHook, when set, signs packages for SignAndEnqueue instead of Sign.
+	// A host that wraps Sign assigns that wrapper here so a queued package still
+	// passes through the wrapper.
+	//
+	// The hook receives SignInput.Counter set to the counter allocated under
+	// the device lock, and AssociationToken already resolved. Pass that
+	// SignInput through to Service.Sign. The hook must not allocate a counter
+	// or enqueue: it runs while the device lock is held, and a store call for
+	// that device deadlocks. It must not call SignAndEnqueue.
+	SignHook func(ctx context.Context, input SignInput) (*SignedRequest, error)
 }
 
 // SignInput contains the tenant/device data needed to create a signed package.
@@ -34,7 +44,16 @@ type SignInput struct {
 	EIDValue         []byte
 	EimTransactionID []byte
 	AssociationToken *int64
-	Package          protocolasn1.EuiccPackage
+	// Counter, when non-nil, is the EuiccPackageSigned counterValue to sign.
+	// Sign does not allocate or persist a counter. Leave it nil to allocate
+	// the next per-eUICC counter from the store. SignAndEnqueue sets it before
+	// calling SignHook.
+	Counter *int64
+	Package protocolasn1.EuiccPackage
+	// tokenResolved is true when AssociationToken is the value to sign,
+	// including nil when no association token is stored. SignAndEnqueue sets
+	// it so signing does not read the store while the device lock is held.
+	tokenResolved bool
 }
 
 // SignedRequest is a constructed EuiccPackageRequest plus the metadata needed
@@ -55,28 +74,110 @@ type SignedRequest struct {
 
 // Sign creates EuiccPackageSigned with a strictly increasing per-eUICC counter,
 // signs its DER encoding, and returns the encoded EuiccPackageRequest.
+// It does not queue the package. Use SignAndEnqueue to sign and queue under
+// one device lock so delivery order matches counter order.
 func (s *Service) Sign(ctx context.Context, input SignInput) (*SignedRequest, error) {
-	if s == nil {
-		return nil, errors.New("euiccpkg: nil Service")
+	if err := s.validateSignInput(input); err != nil {
+		return nil, err
 	}
-	if s.Store == nil {
-		return nil, errors.New("euiccpkg: nil Store")
-	}
-	if s.Signer == nil {
-		return nil, errors.New("euiccpkg: nil Signer")
-	}
-	if s.EimID == "" {
-		return nil, errors.New("euiccpkg: missing eIM ID")
-	}
-	if input.EID == "" {
-		return nil, errors.New("euiccpkg: missing EID")
-	}
-
-	counter, err := s.Store.NextEUICCPackageCounter(ctx, input.TenantID, input.EID)
+	counter, err := s.packageCounter(ctx, input)
 	if err != nil {
 		return nil, err
 	}
+	return s.signWithCounter(ctx, input, counter)
+}
 
+// SignAndEnqueue allocates the next per-eUICC counter, signs the package, and
+// queues it before another counter for that eUICC can be allocated. The IPA
+// receives pending packages in sequence order, and the eUICC rejects a counter
+// that is not strictly greater than the last one it accepted, so those two
+// orders have to be the same.
+//
+// A signature failure leaves the counter unused and stores no operation.
+// SignInput.Counter must be nil; the store assigns it. When SignHook is set,
+// it performs the signature while the device lock is held.
+func (s *Service) SignAndEnqueue(ctx context.Context, input SignInput) (*SignedRequest, storage.Operation, error) {
+	if err := s.validateSignInput(input); err != nil {
+		return nil, storage.Operation{}, err
+	}
+	if input.Counter != nil {
+		return nil, storage.Operation{}, errors.New("euiccpkg: SignAndEnqueue allocates the package counter")
+	}
+	if err := s.resolveAssociationToken(ctx, &input); err != nil {
+		return nil, storage.Operation{}, err
+	}
+
+	var signed *SignedRequest
+	operation, err := s.Store.EnqueueSignedPackage(ctx, input.TenantID, input.EID, func(counter int64) ([]byte, error) {
+		var signErr error
+		signed, signErr = s.signAllocated(ctx, input, counter)
+		if signErr != nil {
+			return nil, signErr
+		}
+		if signed == nil {
+			return nil, errors.New("euiccpkg: sign returned a nil request")
+		}
+		if signed.CounterValue != counter {
+			return nil, fmt.Errorf("euiccpkg: signed counter %d, allocated %d", signed.CounterValue, counter)
+		}
+		return signed.DER, nil
+	})
+	if err != nil {
+		return nil, storage.Operation{}, err
+	}
+	return signed, operation, nil
+}
+
+func (s *Service) validateSignInput(input SignInput) error {
+	if s == nil {
+		return errors.New("euiccpkg: nil Service")
+	}
+	if s.Store == nil {
+		return errors.New("euiccpkg: nil Store")
+	}
+	if s.Signer == nil {
+		return errors.New("euiccpkg: nil Signer")
+	}
+	if s.EimID == "" {
+		return errors.New("euiccpkg: missing eIM ID")
+	}
+	if input.EID == "" {
+		return errors.New("euiccpkg: missing EID")
+	}
+	return nil
+}
+
+func (s *Service) packageCounter(ctx context.Context, input SignInput) (int64, error) {
+	if input.Counter != nil {
+		return *input.Counter, nil
+	}
+	return s.Store.NextEUICCPackageCounter(ctx, input.TenantID, input.EID)
+}
+
+func (s *Service) resolveAssociationToken(ctx context.Context, input *SignInput) error {
+	if input.tokenResolved || input.AssociationToken != nil {
+		input.tokenResolved = true
+		return nil
+	}
+	token, err := s.associationToken(ctx, input.TenantID, input.EID)
+	if err != nil {
+		return err
+	}
+	input.AssociationToken = token
+	input.tokenResolved = true
+	return nil
+}
+
+func (s *Service) signAllocated(ctx context.Context, input SignInput, counter int64) (*SignedRequest, error) {
+	if s.SignHook != nil {
+		assigned := counter
+		input.Counter = &assigned
+		return s.SignHook(ctx, input)
+	}
+	return s.signWithCounter(ctx, input, counter)
+}
+
+func (s *Service) signWithCounter(ctx context.Context, input SignInput, counter int64) (*SignedRequest, error) {
 	signed := protocolasn1.EuiccPackageSigned{
 		EimID:            s.EimID,
 		EID:              cloneBytes(input.EIDValue),
@@ -89,7 +190,7 @@ func (s *Service) Sign(ctx context.Context, input SignInput) (*SignedRequest, er
 		return nil, fmt.Errorf("encode EuiccPackageSigned: %w", err)
 	}
 	token := input.AssociationToken
-	if token == nil {
+	if token == nil && !input.tokenResolved {
 		token, err = s.associationToken(ctx, input.TenantID, input.EID)
 		if err != nil {
 			return nil, err
