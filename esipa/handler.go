@@ -133,7 +133,6 @@ type Handler struct {
 	Logger                *slog.Logger
 
 	forwardMu    sync.Mutex
-	forwardOnce  sync.Once
 	forwardCtx   context.Context
 	forwardState *notificationForward
 
