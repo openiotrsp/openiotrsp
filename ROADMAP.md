@@ -34,8 +34,9 @@ read. Specifically called out:
   is decoded only enough for EID, sequence, kind, and payload persistence;
   `RetrieveNotificationsListRequest`/`Response` and the compact variants
   (`CompactProfileInstallationResult`, `CompactProfileInstallationResultData`,
-  `CompactSuccessResult`, `CompactOtherSignedNotification`) are not yet
-  implemented.
+  `CompactSuccessResult`, `CompactOtherSignedNotification`) are not decoded as
+  structured types. Compact installation results and compact other-signed
+  notifications are expanded to the SGP.22 forms before ES9+.
 - **Structured decoding of the remaining ESipa result and error branches**
   currently retained as raw TLV: the top-level envelopes
   (`EsipaMessageFromIpaToEim`, `EsipaMessageFromEimToIpa`), the
