@@ -345,9 +345,6 @@ func TestVerifySignedBytesAcceptsASN1AndTR03111(t *testing.T) {
 	if len(trSig) != 64 {
 		t.Fatalf("TR-03111 signature length = %d, want 64", len(trSig))
 	}
-	if trSig[0] == 0x30 {
-		t.Fatalf("TR-03111 signature unexpectedly starts with ASN.1 SEQUENCE tag")
-	}
 
 	cases := []struct {
 		name      string

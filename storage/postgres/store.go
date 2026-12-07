@@ -889,7 +889,7 @@ func (s *Store) FinishNotificationForward(ctx context.Context, tenantID storage.
 				WHEN $6 <> '' AND NOT $5 THEN forward_attempts + 1
 				ELSE forward_attempts
 			END,
-			next_forward_at = CASE WHEN $5 THEN NULL ELSE $7 END
+			next_forward_at = CASE WHEN $5 THEN NULL::timestamptz ELSE $7::timestamptz END
 		WHERE tenant_id = $1 AND eid = $2 AND sequence_number = $3
 			AND forwarded_at IS NULL
 	`, tenantString(tenantID), update.EID, update.SequenceNumber, update.Required, update.Accepted, update.Error, next)
