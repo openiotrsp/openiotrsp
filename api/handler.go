@@ -37,6 +37,11 @@ type Handler struct {
 	TenantResolver TenantResolver
 	PackageService *euiccpkg.Service
 	MaxBodyBytes   int64
+	// ForwardNotification delivers one stored notification to its
+	// notificationAddress. queued is false when that sequence was already
+	// accepted. The eIM server sets this; a nil func makes the forward route
+	// answer 503.
+	ForwardNotification func(ctx context.Context, eid string, sequence int64) (queued bool, err error)
 }
 
 // NewHandler creates a northbound API handler.
@@ -72,6 +77,7 @@ func (h *Handler) HTTPHandler() http.Handler {
 	mux.HandleFunc("GET /v1/devices/{eid}/euicc-data", h.euiccData)
 	mux.HandleFunc("GET /v1/devices/{eid}/status", h.deviceStatus)
 	mux.HandleFunc("GET /v1/devices/{eid}/notifications", h.deviceNotifications)
+	mux.HandleFunc("POST /v1/devices/{eid}/notifications/{sequence}/forward", h.forwardDeviceNotification)
 	mux.HandleFunc("GET /v1/operations/{id}", h.operationResult)
 	return mux
 }
@@ -208,15 +214,23 @@ type resultResponse struct {
 }
 
 type notificationResponse struct {
-	SequenceNumber int64     `json:"sequenceNumber"`
-	Kind           string    `json:"kind"`
-	PayloadBase64  string    `json:"payloadBase64"`
-	CreatedAt      time.Time `json:"createdAt"`
+	SequenceNumber int64      `json:"sequenceNumber"`
+	Kind           string     `json:"kind"`
+	PayloadBase64  string     `json:"payloadBase64"`
+	CreatedAt      time.Time  `json:"createdAt"`
+	ForwardedAt    *time.Time `json:"forwardedAt,omitempty"`
+	ForwardError   string     `json:"forwardError,omitempty"`
 }
 
 type notificationsResponse struct {
 	EID           string                 `json:"eid"`
 	Notifications []notificationResponse `json:"notifications"`
+}
+
+type notificationForwardResponse struct {
+	EID            string `json:"eid"`
+	SequenceNumber int64  `json:"sequenceNumber"`
+	Status         string `json:"status"`
 }
 
 type operationResultResponse struct {
@@ -666,9 +680,51 @@ func (h *Handler) deviceNotifications(w http.ResponseWriter, r *http.Request) {
 			Kind:           notification.Kind,
 			PayloadBase64:  base64.StdEncoding.EncodeToString(notification.Payload),
 			CreatedAt:      notification.CreatedAt,
+			ForwardedAt:    notification.ForwardedAt,
+			ForwardError:   notification.ForwardError,
 		})
 	}
 	writeJSON(w, http.StatusOK, response)
+}
+
+func (h *Handler) forwardDeviceNotification(w http.ResponseWriter, r *http.Request) {
+	if h.ForwardNotification == nil {
+		writeError(w, http.StatusServiceUnavailable, errors.New("notification forward is not configured"))
+		return
+	}
+	if _, ok := h.resolveTenant(w, r); !ok {
+		return
+	}
+	eid, _, err := parseEID(r.PathValue("eid"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	sequence, err := strconv.ParseInt(r.PathValue("sequence"), 10, 64)
+	if err != nil || sequence <= 0 {
+		writeError(w, http.StatusBadRequest, errors.New("api: sequence must be a positive integer"))
+		return
+	}
+	queued, err := h.ForwardNotification(r.Context(), eid, sequence)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			writeStoreError(w, err)
+			return
+		}
+		writeError(w, http.StatusConflict, err)
+		return
+	}
+	status := "forwarded"
+	code := http.StatusOK
+	if queued {
+		status = "queued"
+		code = http.StatusAccepted
+	}
+	writeJSON(w, code, notificationForwardResponse{
+		EID:            eid,
+		SequenceNumber: sequence,
+		Status:         status,
+	})
 }
 
 func (h *Handler) eimStatus(w http.ResponseWriter, r *http.Request) {

@@ -100,9 +100,7 @@ func TestIndirectInstallationResultClosesRememberedTrigger(t *testing.T) {
 		notice := marshalTLV(t, bertlv.NewChildren(tagHandleNotify, samplePendingNotification(t, fx.eid, 7, "enable")))
 		response := handleTLV(t, fx.ctx, fx.handler, notice)
 		assertEmptyNotification(t, response)
-		if notificationCalls(fx.transport) != before+1 {
-			t.Fatal("OtherSignedNotification was not forwarded")
-		}
+		waitNotificationCalls(t, fx.transport, before+1)
 		if !bytes.Equal(lastNotification(t, fx.transport), notice) {
 			t.Fatal("OtherSignedNotification was rewritten")
 		}

@@ -240,6 +240,27 @@ func (r *Relay) smdpForTransaction(transactionID []byte) (string, error) {
 	return "", errUnknownSession
 }
 
+// StatusError is an HTTP response from the SM-DP+ other than a 2xx.
+// StatusCode is the numeric status. Status is the status line, and Body is
+// the response body.
+type StatusError struct {
+	StatusCode int
+	Status     string
+	Body       string
+}
+
+// Error returns the same text the relay used before StatusError existed.
+func (e *StatusError) Error() string {
+	if e == nil {
+		return "relay: SM-DP+ request failed"
+	}
+	status := e.Status
+	if status == "" {
+		status = http.StatusText(e.StatusCode)
+	}
+	return fmt.Sprintf("relay: SM-DP+ returned %s: %s", status, strings.TrimSpace(e.Body))
+}
+
 // HTTPTransport posts raw relay payloads using the SGP.22 ES9+ ASN.1 HTTP
 // binding and euicc-go's HTTP client configuration so the SGP.26 CI root bundle
 // is trusted.
@@ -283,7 +304,11 @@ func (t HTTPTransport) Post(ctx context.Context, smdpAddress string, _ Endpoint,
 		return Response{}, err
 	}
 	if httpResponse.StatusCode > 299 {
-		return Response{}, fmt.Errorf("relay: SM-DP+ returned %s: %s", httpResponse.Status, strings.TrimSpace(string(body)))
+		return Response{}, &StatusError{
+			StatusCode: httpResponse.StatusCode,
+			Status:     httpResponse.Status,
+			Body:       string(body),
+		}
 	}
 	responsePayload, err := unwrapRemoteProfileProvisioning(body)
 	if err != nil {

@@ -504,6 +504,40 @@ func TestEveryEndpointResolvesTenant(t *testing.T) {
 	}
 }
 
+func TestForwardNotificationRoute(t *testing.T) {
+	t.Parallel()
+
+	handler := NewHandler(memory.New(), DefaultTenantResolver{}, nil)
+	server := httptest.NewServer(handler.HTTPHandler())
+	t.Cleanup(server.Close)
+
+	missing := doRequest(t, server, http.MethodPost, "/v1/devices/"+testEID+"/notifications/41/forward", nil)
+	if missing.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 when forward is not configured", missing.Code)
+	}
+	var gotEID string
+	var gotSeq int64
+	handler.ForwardNotification = func(_ context.Context, eid string, sequence int64) (bool, error) {
+		gotEID = eid
+		gotSeq = sequence
+		return true, nil
+	}
+	queued := doRequest(t, server, http.MethodPost, "/v1/devices/"+testEID+"/notifications/41/forward", nil)
+	if queued.Code != http.StatusAccepted {
+		t.Fatalf("status = %d body = %s, want 202", queued.Code, queued.Body.String())
+	}
+	if gotEID != testEID || gotSeq != 41 {
+		t.Fatalf("forward(%s, %d), want %s sequence 41", gotEID, gotSeq, testEID)
+	}
+	var body notificationForwardResponse
+	if err := json.Unmarshal(queued.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Status != "queued" || body.SequenceNumber != 41 {
+		t.Fatalf("body = %#v, want queued sequence 41", body)
+	}
+}
+
 func newTestServer(t *testing.T, store storage.Store, resolver TenantResolver) *httptest.Server {
 	t.Helper()
 	fixture, err := mockipa.LoadSGP26SoftwareFixture("")

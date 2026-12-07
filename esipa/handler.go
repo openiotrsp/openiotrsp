@@ -122,7 +122,20 @@ type Handler struct {
 	// handlers must leave this false so state is not updated from unverified EPRs.
 	AllowUnverifiedEUICCPackageResults bool
 	Relay                              *relay.Relay
-	Logger                             *slog.Logger
+	// LocalNotificationAddresses are this eIM's FQDN and eimId. A pending
+	// notification whose notificationAddress matches one of them is stored and
+	// not forwarded. Comparison is case-insensitive. Set this before Start or
+	// the first notification.
+	LocalNotificationAddresses []string
+	// notificationRetryBase is the first delay after a failed ES9+' delivery.
+	// Zero uses the default of one second. Later attempts double until a cap.
+	notificationRetryBase time.Duration
+	Logger                *slog.Logger
+
+	forwardMu    sync.Mutex
+	forwardOnce  sync.Once
+	forwardCtx   context.Context
+	forwardState *notificationForward
 
 	blockwiseMu        sync.Mutex
 	blockwiseResponses map[string]coapBlockwiseResponse
@@ -160,17 +173,17 @@ func EncodeResponse(response Response) ([]byte, error) {
 // Handle applies one decoded ESipa request to the Store and returns the decoded
 // response. HTTP and CoAP/DTLS transports call this same function.
 func Handle(ctx context.Context, store storage.Store, tenantID storage.TenantID, request Request) (Response, error) {
-	return handle(ctx, store, tenantID, request, nil, false, nil, nil)
+	return handle(ctx, store, tenantID, request, nil, false, nil, nil, nil)
 }
 
 func (h *Handler) handle(ctx context.Context, request Request) (Response, error) {
 	if h == nil {
 		return Response{}, errors.New("esipa: nil Handler")
 	}
-	return handle(ctx, h.Store, h.TenantID, request, h.EUICCPublicKey, h.AllowUnverifiedEUICCPackageResults, h.Relay, h.Logger)
+	return handle(ctx, h.Store, h.TenantID, request, h.EUICCPublicKey, h.AllowUnverifiedEUICCPackageResults, h.Relay, h.notificationForwarder(), h.Logger)
 }
 
-func handle(ctx context.Context, store storage.Store, tenantID storage.TenantID, request Request, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool, relayService *relay.Relay, logger *slog.Logger) (Response, error) {
+func handle(ctx context.Context, store storage.Store, tenantID storage.TenantID, request Request, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool, relayService *relay.Relay, forward *notificationForward, logger *slog.Logger) (Response, error) {
 	if request.Message.Raw == nil {
 		return Response{}, errors.New("esipa: missing request message")
 	}
@@ -178,7 +191,7 @@ func handle(ctx context.Context, store storage.Store, tenantID storage.TenantID,
 
 	switch {
 	case shouldRelay(request.Message.Raw, relayService):
-		return handleRelay(ctx, store, tenantID, request, relayService, logger)
+		return handleRelay(ctx, store, tenantID, request, relayService, forward, logger)
 	case request.Message.Raw.Tag.Equal(tagGetEimPackage):
 		if store == nil {
 			return Response{}, errors.New("esipa: nil Store")
@@ -188,17 +201,17 @@ func handle(ctx context.Context, store storage.Store, tenantID storage.TenantID,
 		if store == nil {
 			return Response{}, errors.New("esipa: nil Store")
 		}
-		return handleProvideEimPackageResult(ctx, store, tenantID, request.Message.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger, request.Raw)
+		return handleProvideEimPackageResult(ctx, store, tenantID, request.Message.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger, request.Raw, forward)
 	case request.Message.Raw.Tag.Equal(tagTransferPackage):
 		if store == nil {
 			return Response{}, errors.New("esipa: nil Store")
 		}
-		return handleTransferEimPackageResponse(ctx, store, tenantID, request.Message.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger)
+		return handleTransferEimPackageResponse(ctx, store, tenantID, request.Message.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger, forward)
 	case request.Message.Raw.Tag.Equal(tagHandleNotify):
 		if store == nil {
 			return Response{}, errors.New("esipa: nil Store")
 		}
-		return handleNotification(ctx, store, tenantID, request.Message.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults)
+		return handleNotification(ctx, store, tenantID, request.Message.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, forward)
 	default:
 		return Response{}, fmt.Errorf("%w: %s", errUnsupportedMessage, request.Message.Raw.Tag.String())
 	}
@@ -222,43 +235,59 @@ func shouldRelay(tlv *bertlv.TLV, relayService *relay.Relay) bool {
 	if !tlv.Tag.Equal(tagHandleNotify) {
 		return true
 	}
-	if isLocalHandleNotification(tlv) {
+	// Provide results and other pending notifications are stored first. An
+	// external notificationAddress is forwarded after the IPA is acknowledged.
+	// Profile installation results stay on this synchronous path: compact
+	// results are rebuilt here, then ES9+ runs before BF54 is recorded.
+	if provideResultTLV(tlv) != nil {
+		return false
+	}
+	if isProfileInstallationRelay(tlv) {
+		payload, err := tlv.MarshalBinary()
+		if err != nil {
+			return false
+		}
+		// A compact installation result is rebuilt before the SM-DP+ hop. Route
+		// it here even when the transaction is unknown, so a missing download
+		// session fails expansion and does not fall through to local storage.
+		if findCompactProfileInstallation(tlv) != nil {
+			return true
+		}
+		return relayService.CanHandleNotification(payload)
+	}
+	if _, err := notificationsFromHandleNotification(tlv); err == nil {
 		return false
 	}
 	payload, err := tlv.MarshalBinary()
 	if err != nil {
 		return false
 	}
-	// A compact installation result is rebuilt before the SM-DP+ hop. Route
-	// it here even when the transaction is unknown, so a missing download
-	// session fails expansion and does not fall through to local storage.
-	if findCompactProfileInstallation(tlv) != nil {
-		return true
-	}
 	return relayService.CanHandleNotification(payload)
 }
 
-func isLocalHandleNotification(tlv *bertlv.TLV) bool {
-	if provideResultTLV(tlv) != nil {
+// isProfileInstallationRelay reports a HandleNotification whose selected
+// pending notification is a profile installation result. SGP.32 v1.3 §5.7.4
+// sends that result to the SM-DP+ of the indirect download session.
+func isProfileInstallationRelay(tlv *bertlv.TLV) bool {
+	if findCompactProfileInstallation(tlv) != nil {
 		return true
 	}
-	if tlv == nil || !tlv.Tag.Equal(tagHandleNotify) || len(tlv.Children) != 1 {
-		return false
-	}
-	if !tlv.Children[0].Tag.Equal(tagNotificationList) {
-		return false
-	}
-	// pendingNotification [0] is also context [0]. A profile installation
-	// result under that tag is an SM-DP+ notification, not a local
-	// notificationsList. The compact arm is context [0]; the full arm is BF37.
-	if findCompactProfileInstallation(tlv) != nil {
-		return false
-	}
-	pending := tlv.Children[0]
-	return len(pending.Children) != 1 || !pending.Children[0].Tag.Equal(tagProfileInstall)
+	pending := selectedPendingNotification(tlv)
+	return pending != nil && pending.Tag.Equal(tagProfileInstall)
 }
 
-func handleRelay(ctx context.Context, store storage.Store, tenantID storage.TenantID, request Request, relayService *relay.Relay, logger *slog.Logger) (Response, error) {
+func selectedPendingNotification(tlv *bertlv.TLV) *bertlv.TLV {
+	if tlv == nil || !tlv.Tag.Equal(tagHandleNotify) || len(tlv.Children) != 1 {
+		return nil
+	}
+	pending := tlv.Children[0]
+	if pending.Tag.Equal(tagNotificationList) && len(pending.Children) == 1 {
+		return pending.Children[0]
+	}
+	return pending
+}
+
+func handleRelay(ctx context.Context, store storage.Store, tenantID storage.TenantID, request Request, relayService *relay.Relay, forward *notificationForward, logger *slog.Logger) (Response, error) {
 	payload, err := relayRequestPayload(request)
 	if err != nil {
 		return Response{}, err
@@ -304,7 +333,7 @@ func handleRelay(ctx context.Context, store storage.Store, tenantID storage.Tena
 		// trigger locally as BF54 and still answer with an empty 204. Do not
 		// send that BF54 to the IPA. §2.11.2.3's direct BF54 stays on the
 		// local HandleNotification path.
-		if err := recordIndirectProfileInstallation(ctx, store, tenantID, relayService, payload); err != nil {
+		if err := recordIndirectProfileInstallation(ctx, store, tenantID, relayService, payload, forward, logger); err != nil {
 			return Response{}, err
 		}
 		return Response{}, nil
@@ -383,7 +412,7 @@ func handleGetEimPackage(ctx context.Context, store storage.Store, tenantID stor
 
 // handleProvideEimPackageResult records one provide result. tlv is either the
 // BF50 itself or the BF3D envelope an IPAe wraps it in.
-func handleProvideEimPackageResult(ctx context.Context, store storage.Store, tenantID storage.TenantID, tlv *bertlv.TLV, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool, logger *slog.Logger, requestBytes []byte) (Response, error) {
+func handleProvideEimPackageResult(ctx context.Context, store storage.Store, tenantID storage.TenantID, tlv *bertlv.TLV, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool, logger *slog.Logger, requestBytes []byte, forward *notificationForward) (Response, error) {
 	provideTLV := provideResultTLV(tlv)
 	if provideTLV == nil {
 		return Response{}, fmt.Errorf("%w: %s does not carry a provide result", errUnsupportedMessage, firstTLVTagHex(tlv))
@@ -400,7 +429,7 @@ func handleProvideEimPackageResult(ctx context.Context, store storage.Store, ten
 	if code != nil {
 		return provideResultErrorResponse(*code)
 	}
-	ack, empty, err := recordEimPackageResult(ctx, store, tenantID, eid, request.EimPackageResult.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger)
+	ack, empty, err := recordEimPackageResult(ctx, store, tenantID, eid, request.EimPackageResult.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger, forward)
 	if errors.Is(err, storage.ErrNotFound) {
 		return provideResultErrorResponse(provideResultErrorEIDNotFound)
 	}
@@ -413,7 +442,7 @@ func handleProvideEimPackageResult(ctx context.Context, store storage.Store, ten
 	return provideResultAckResponse(ack)
 }
 
-func handleTransferEimPackageResponse(ctx context.Context, store storage.Store, tenantID storage.TenantID, tlv *bertlv.TLV, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool, logger *slog.Logger) (Response, error) {
+func handleTransferEimPackageResponse(ctx context.Context, store storage.Store, tenantID storage.TenantID, tlv *bertlv.TLV, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool, logger *slog.Logger, forward *notificationForward) (Response, error) {
 	var request protocolasn1.TransferEimPackageResponse
 	if err := request.UnmarshalBERTLV(tlv); err != nil {
 		return Response{}, err
@@ -427,33 +456,44 @@ func handleTransferEimPackageResponse(ctx context.Context, store storage.Store, 
 	if code != nil {
 		return transferAckResponse(nil)
 	}
-	ack, _, err := recordEimPackageResult(ctx, store, tenantID, eid, request.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger)
+	ack, _, err := recordEimPackageResult(ctx, store, tenantID, eid, request.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger, forward)
 	if err != nil {
 		return Response{}, err
 	}
 	return transferAckResponse(ack)
 }
 
-func handleNotification(ctx context.Context, store storage.Store, tenantID storage.TenantID, tlv *bertlv.TLV, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool) (Response, error) {
+func handleNotification(ctx context.Context, store storage.Store, tenantID storage.TenantID, tlv *bertlv.TLV, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool, forward *notificationForward) (Response, error) {
 	if provideResultTLV(tlv) != nil {
 		// A provide result delivered as a notification stays a notification:
 		// the eIM records it and answers with an empty body.
-		_, err := handleProvideEimPackageResult(ctx, store, tenantID, tlv, euiccPublicKey, allowUnverifiedEUICCPackageResults, nil, nil)
+		_, err := handleProvideEimPackageResult(ctx, store, tenantID, tlv, euiccPublicKey, allowUnverifiedEUICCPackageResults, nil, nil, forward)
 		return Response{}, err
 	}
 	notifications, err := notificationsFromHandleNotification(tlv)
 	if err != nil {
 		return Response{}, err
 	}
+	stored := make([]storage.Notification, 0, len(notifications))
 	for _, notification := range notifications {
+		if forward != nil {
+			notification = forward.prepare(notification)
+		}
 		if err := store.StoreNotification(ctx, tenantID, notification); err != nil {
+			if forward != nil {
+				forward.schedule(stored)
+			}
 			return Response{}, err
 		}
+		stored = append(stored, notification)
+	}
+	if forward != nil {
+		forward.schedule(stored)
 	}
 	return Response{}, nil
 }
 
-func recordNotificationsFromList(ctx context.Context, store storage.Store, tenantID storage.TenantID, eid string, tlv *bertlv.TLV) ([]protocolasn1.SequenceNumber, error) {
+func recordNotificationsFromList(ctx context.Context, store storage.Store, tenantID storage.TenantID, eid string, tlv *bertlv.TLV, forward *notificationForward) ([]protocolasn1.SequenceNumber, error) {
 	if tlv == nil {
 		return nil, nil
 	}
@@ -462,15 +502,26 @@ func recordNotificationsFromList(ctx context.Context, store storage.Store, tenan
 		return nil, err
 	}
 	sequenceNumbers := make([]protocolasn1.SequenceNumber, 0, len(notifications.Notifications))
+	stored := make([]storage.Notification, 0, len(notifications.Notifications))
 	for index := range notifications.Notifications {
 		notification, err := notificationFromPending(eid, &notifications.Notifications[index])
 		if err != nil {
 			return nil, err
 		}
+		if forward != nil {
+			notification = forward.prepare(notification)
+		}
 		if err := store.StoreNotification(ctx, tenantID, notification); err != nil {
+			if forward != nil {
+				forward.schedule(stored)
+			}
 			return nil, err
 		}
+		stored = append(stored, notification)
 		sequenceNumbers = append(sequenceNumbers, protocolasn1.SequenceNumber(notification.SequenceNumber))
+	}
+	if forward != nil {
+		forward.schedule(stored)
 	}
 	return sequenceNumbers, nil
 }
@@ -604,6 +655,7 @@ func recordEimPackageResult(
 	euiccPublicKey EUICCPublicKeyResolver,
 	allowUnverifiedEUICCPackageResults bool,
 	logger *slog.Logger,
+	forward *notificationForward,
 ) (*protocolasn1.EimAcknowledgements, bool, error) {
 	if tlv == nil {
 		return nil, false, errors.New("esipa: missing EimPackageResult")
@@ -617,7 +669,7 @@ func recordEimPackageResult(
 		return ack, false, err
 	}
 	if tlv.Tag.Equal(tagIpaEuiccData) {
-		return recordIpaEuiccDataResponse(ctx, store, tenantID, eid, tlv, payload, logger)
+		return recordIpaEuiccDataResponse(ctx, store, tenantID, eid, tlv, payload, logger, forward)
 	}
 	if tlv.Tag.Equal(bertlv.Universal.Primitive(2)) || tlv.Tag.Equal(bertlv.ContextSpecific.Constructed(0)) {
 		var result protocolasn1.EimPackageResult
@@ -712,7 +764,7 @@ func recordEimPackageResult(
 		}
 	}
 	sequenceNumbers = appendAckSequences(sequenceNumbers, packageResultAckSequences(&result)...)
-	notificationSequences, err := recordNotificationsFromList(ctx, store, tenantID, eid, notificationList)
+	notificationSequences, err := recordNotificationsFromList(ctx, store, tenantID, eid, notificationList, forward)
 	if err != nil {
 		return nil, false, err
 	}
@@ -728,6 +780,7 @@ func recordIpaEuiccDataResponse(
 	tlv *bertlv.TLV,
 	payload []byte,
 	logger *slog.Logger,
+	forward *notificationForward,
 ) (*protocolasn1.EimAcknowledgements, bool, error) {
 	var response protocolasn1.IpaEuiccDataResponse
 	if err := response.UnmarshalBERTLV(tlv); err != nil {
@@ -767,7 +820,7 @@ func recordIpaEuiccDataResponse(
 	}
 	var sequenceNumbers []protocolasn1.SequenceNumber
 	if response.Data != nil {
-		notificationSequences, err := recordNotificationsFromList(ctx, store, tenantID, eid, response.Data.NotificationsRaw)
+		notificationSequences, err := recordNotificationsFromList(ctx, store, tenantID, eid, response.Data.NotificationsRaw, forward)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1132,15 +1185,20 @@ func applyEUICCPackageOperationState(
 // The trigger is the one whose eimTransactionId was stored on the download
 // session at InitiateAuthentication. Another pending trigger for the same
 // eUICC is left pending. A session with no remembered eimTransactionId, or a
-// notification that is not a ProfileInstallationResult, writes nothing.
-// Profile inventory is unchanged: recordProfileDownloadTriggerResult does not
-// invent an ICCID or profileState from the installation result.
+// notification that is not a ProfileInstallationResult, writes no BF54.
+// When the result carries NotificationMetadata, its sequence and ICCID are
+// stored as an already-accepted notification so a later lower sequence for
+// that profile is not forwarded. Profile inventory is unchanged:
+// recordProfileDownloadTriggerResult does not invent an ICCID or profileState
+// from the installation result.
 func recordIndirectProfileInstallation(
 	ctx context.Context,
 	store storage.Store,
 	tenantID storage.TenantID,
 	relayService *relay.Relay,
 	payload []byte,
+	forward *notificationForward,
+	logger *slog.Logger,
 ) error {
 	if store == nil || relayService == nil {
 		return nil
@@ -1158,7 +1216,18 @@ func recordIndirectProfileInstallation(
 		return nil
 	}
 	session, ok := relayService.DownloadContext(parsed.Data.TransactionID)
-	if !ok || session.EID == "" || len(session.EimTransactionID) == 0 {
+	if !ok || session.EID == "" {
+		return nil
+	}
+	if raw, err := installation.MarshalBinary(); err == nil {
+		if noteErr := noteRelayedInstallation(ctx, store, tenantID, session.EID, raw, logger); noteErr != nil && logger != nil {
+			logger.Warn("record relayed installation sequence", "eid", session.EID, "error", noteErr)
+		}
+		if forward != nil {
+			forward.kickNext(ctx, session.EID, notificationICCID(raw))
+		}
+	}
+	if len(session.EimTransactionID) == 0 {
 		return nil
 	}
 	result := &protocolasn1.ProfileDownloadTriggerResult{
