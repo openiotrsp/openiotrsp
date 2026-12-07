@@ -552,21 +552,12 @@ func (h *Handler) enqueueProfileOperation(w http.ResponseWriter, r *http.Request
 		return
 	}
 	pkg := build(iccid)
-	signed, err := service.Sign(r.Context(), euiccpkg.SignInput{
+	_, operation, err := service.SignAndEnqueue(r.Context(), euiccpkg.SignInput{
 		TenantID:         tenantID,
 		EID:              eid,
 		EIDValue:         eidValue,
 		EimTransactionID: transactionID,
 		Package:          pkg,
-	})
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	operation, err := h.Store.EnqueueOperation(r.Context(), tenantID, storage.OperationRequest{
-		EID:     eid,
-		Kind:    storage.OperationEuiccPackage,
-		Payload: signed.DER,
 	})
 	if err != nil {
 		writeStoreError(w, err)
@@ -608,21 +599,12 @@ func (h *Handler) enqueueDeviceOperation(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	signed, err := service.Sign(r.Context(), euiccpkg.SignInput{
+	_, operation, err := service.SignAndEnqueue(r.Context(), euiccpkg.SignInput{
 		TenantID:         tenantID,
 		EID:              eid,
 		EIDValue:         eidValue,
 		EimTransactionID: transactionID,
 		Package:          pkg,
-	})
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	operation, err := h.Store.EnqueueOperation(r.Context(), tenantID, storage.OperationRequest{
-		EID:     eid,
-		Kind:    storage.OperationEuiccPackage,
-		Payload: signed.DER,
 	})
 	if err != nil {
 		writeStoreError(w, err)

@@ -172,6 +172,158 @@ func TestConcurrentCounterConstruction(t *testing.T) {
 	}
 }
 
+func TestSignAndEnqueueCounterFollowsQueueOrder(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := memory.New()
+	eid := "eid-sign-and-enqueue"
+	if err := store.RegisterDevice(ctx, storage.DefaultTenantID, storage.Device{EID: eid}); err != nil {
+		t.Fatalf("RegisterDevice() error = %v", err)
+	}
+	service := &Service{Store: store, Signer: newTestSigner(t), EimID: "eim.example"}
+
+	const count = 20
+	var wg sync.WaitGroup
+	wg.Add(count)
+	errs := make(chan error, count)
+	for range count {
+		go func() {
+			defer wg.Done()
+			if _, _, err := service.SignAndEnqueue(ctx, SignInput{
+				TenantID: storage.DefaultTenantID,
+				EID:      eid,
+				EIDValue: testEID(3),
+				Package:  Enable([]byte{0x89, 0x10}, false),
+			}); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pending, err := store.FetchPendingOperations(ctx, storage.DefaultTenantID, eid, count)
+	if err != nil {
+		t.Fatalf("FetchPendingOperations() error = %v", err)
+	}
+	if len(pending) != count {
+		t.Fatalf("fetched %d operations, want %d", len(pending), count)
+	}
+	for index, operation := range pending {
+		var request protocolasn1.EuiccPackageRequest
+		if err := protocolasn1.Decode(operation.Payload, &request); err != nil {
+			t.Fatalf("Decode(sequence %d) error = %v", operation.SequenceNumber, err)
+		}
+		want := int64(index + 1)
+		if request.EuiccPackageSigned.CounterValue != want {
+			t.Fatalf("sequence %d counter = %d, want %d", operation.SequenceNumber, request.EuiccPackageSigned.CounterValue, want)
+		}
+	}
+}
+
+func TestSignAndEnqueueSignerErrorReusesCounter(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := memory.New()
+	eid := "eid-sign-failure"
+	if err := store.RegisterDevice(ctx, storage.DefaultTenantID, storage.Device{EID: eid}); err != nil {
+		t.Fatalf("RegisterDevice() error = %v", err)
+	}
+	signErr := errors.New("kms unavailable")
+	service := &Service{
+		Store:  store,
+		Signer: &failOnceSigner{testSigner: newTestSigner(t), err: signErr},
+		EimID:  "eim.example",
+	}
+	input := SignInput{
+		TenantID: storage.DefaultTenantID,
+		EID:      eid,
+		EIDValue: testEID(4),
+		Package:  Disable([]byte{0x89, 0x10}),
+	}
+	if _, _, err := service.SignAndEnqueue(ctx, input); !errors.Is(err, signErr) {
+		t.Fatalf("SignAndEnqueue(sign error) error = %v, want %v", err, signErr)
+	}
+	pending, err := store.FetchPendingOperations(ctx, storage.DefaultTenantID, eid, 10)
+	if err != nil {
+		t.Fatalf("FetchPendingOperations(after failure) error = %v", err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("pending after sign failure = %d, want 0", len(pending))
+	}
+
+	signed, operation, err := service.SignAndEnqueue(ctx, input)
+	if err != nil {
+		t.Fatalf("SignAndEnqueue(retry) error = %v", err)
+	}
+	if signed.CounterValue != 1 {
+		t.Fatalf("counter = %d, want 1", signed.CounterValue)
+	}
+	if !bytes.Equal(operation.Payload, signed.DER) {
+		t.Fatal("queued payload does not match the signed request")
+	}
+	var queued protocolasn1.EuiccPackageRequest
+	if err := protocolasn1.Decode(operation.Payload, &queued); err != nil {
+		t.Fatalf("Decode() error = %v", err)
+	}
+	if queued.EuiccPackageSigned.CounterValue != 1 {
+		t.Fatalf("queued counter = %d, want 1", queued.EuiccPackageSigned.CounterValue)
+	}
+}
+
+func TestSignAndEnqueueUsesSignHook(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := memory.New()
+	eid := "eid-sign-hook"
+	if err := store.RegisterDevice(ctx, storage.DefaultTenantID, storage.Device{EID: eid}); err != nil {
+		t.Fatalf("RegisterDevice() error = %v", err)
+	}
+	service := &Service{Store: store, Signer: newTestSigner(t), EimID: "eim.example"}
+	var calls int
+	service.SignHook = func(ctx context.Context, input SignInput) (*SignedRequest, error) {
+		calls++
+		if input.Counter == nil || *input.Counter != 1 {
+			t.Fatalf("hook counter = %v, want 1", input.Counter)
+		}
+		if !input.tokenResolved {
+			t.Fatal("association token was not resolved before the hook")
+		}
+		return service.Sign(ctx, input)
+	}
+
+	signed, operation, err := service.SignAndEnqueue(ctx, SignInput{
+		TenantID: storage.DefaultTenantID,
+		EID:      eid,
+		EIDValue: testEID(5),
+		Package:  Delete([]byte{0x89, 0x10}),
+	})
+	if err != nil {
+		t.Fatalf("SignAndEnqueue() error = %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("SignHook calls = %d, want 1", calls)
+	}
+	if signed.CounterValue != 1 || !bytes.Equal(operation.Payload, signed.DER) {
+		t.Fatalf("counter = %d, payload match = %v", signed.CounterValue, bytes.Equal(operation.Payload, signed.DER))
+	}
+	next, err := store.NextEUICCPackageCounter(ctx, storage.DefaultTenantID, eid)
+	if err != nil {
+		t.Fatalf("NextEUICCPackageCounter() error = %v", err)
+	}
+	if next != 2 {
+		t.Fatalf("next counter = %d, want 2", next)
+	}
+}
+
 func TestVerifySignedBytesAcceptsASN1AndTR03111(t *testing.T) {
 	t.Parallel()
 
@@ -1112,6 +1264,20 @@ func TestParseOperationResultUnknownArmIsNotFound(t *testing.T) {
 	if !errors.Is(err, ErrResultNotFound) {
 		t.Fatalf("ParseOperationResult(foreign arm) error = %v, want ErrResultNotFound", err)
 	}
+}
+
+type failOnceSigner struct {
+	*testSigner
+	err    error
+	failed bool
+}
+
+func (s *failOnceSigner) Sign(ctx context.Context, payload []byte) ([]byte, error) {
+	if !s.failed {
+		s.failed = true
+		return nil, s.err
+	}
+	return s.testSigner.Sign(ctx, payload)
 }
 
 type testSigner struct {

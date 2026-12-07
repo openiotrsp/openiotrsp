@@ -171,6 +171,20 @@ type Store interface {
 	SetEUICCState(ctx context.Context, tenantID TenantID, state EUICCState) error
 	NextEUICCPackageCounter(ctx context.Context, tenantID TenantID, eid string) (int64, error)
 	EnqueueOperation(ctx context.Context, tenantID TenantID, operation OperationRequest) (Operation, error)
+	// EnqueueSignedPackage allocates the next EuiccPackageSigned counter and the
+	// next operation sequence for one device, calls sign with that counter, and
+	// stores the returned payload as a pending euicc-package before any later
+	// counter for that device can be allocated. SGP.32 rejects a counter less
+	// than or equal to the last one the eUICC accepted, and the IPA is served
+	// in sequence-number order, so the counter must not be handed out until the
+	// package that holds the previous counter is queued.
+	//
+	// sign runs while the device is locked: Postgres holds the devices row with
+	// SELECT FOR UPDATE, and the memory store holds its mutex. sign must not
+	// call back into this Store. A slow sign delays other commands for that
+	// eUICC only. If sign returns an error, the counter and sequence are left
+	// unchanged and no operation is stored.
+	EnqueueSignedPackage(ctx context.Context, tenantID TenantID, eid string, sign func(counter int64) ([]byte, error)) (Operation, error)
 	GetOperation(ctx context.Context, tenantID TenantID, operationID int64) (Operation, error)
 	GetOperationBySequence(ctx context.Context, tenantID TenantID, eid string, sequenceNumber int64) (Operation, error)
 	FetchPendingOperations(ctx context.Context, tenantID TenantID, eid string, limit int) ([]Operation, error)
