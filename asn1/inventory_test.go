@@ -126,7 +126,7 @@ var sgp32ModuleInventory = []moduleStructureInventoryEntry{
 	{"CompactProfileInstallationResult", implementationRawTLV, "esipa expands this into ProfileInstallationResult before ES9+.HandleNotification."},
 	{"CompactProfileInstallationResultData", implementationRawTLV, "esipa reads transactionId, seqNumber, iccidPresent, and compactFinalResult when rebuilding the signed PIR."},
 	{"CompactSuccessResult", implementationRawTLV, "esipa restores SuccessResult.aid from a stored tag 4F or the SGP.02 layout, and the default success simaResponse when the compact form omits them."},
-	{"CompactOtherSignedNotification", implementationRawTLV, "esipa expands this into SGP.22 OtherSignedNotification before ES9+.HandleNotification, copying BF2F and 5F37 and appending the eUICC and EUM certificates."},
+	{"CompactOtherSignedNotification", implementationRawTLV, "esipa expands this into SGP.22 OtherSignedNotification before ES9+.HandleNotification as CHOICE [1] (tag A1). BF2F and 5F37 are copied, and the eUICC and EUM certificates are appended directly under A1."},
 	{"CancelSessionResponse", implementationRawTLV, "Stage 14 indirect-download relay preserves cancel-session response bytes; structured decoding remains deferred."},
 	{"CompactCancelSessionResponseOk", implementationNotImplemented, "Deferred compact cancellation flow."},
 	{"CompactEuiccCancelSessionSigned", implementationNotImplemented, "Deferred compact cancellation flow."},
