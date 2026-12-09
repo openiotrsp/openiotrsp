@@ -54,6 +54,7 @@ type notificationForward struct {
 	retryBase time.Duration
 	logger    *slog.Logger
 	baseCtx   context.Context
+	binding   func(context.Context, NotificationForwardInfo) relay.NotificationBinding
 
 	mu       sync.Mutex
 	inflight map[string]struct{}
@@ -113,9 +114,40 @@ func (h *Handler) notificationForwarder() *notificationForward {
 		retryBase: h.notificationRetryBase,
 		logger:    h.Logger,
 		baseCtx:   ctx,
+		binding:   h.NotificationBinding,
 		inflight:  map[string]struct{}{},
 	}
 	return h.forwardState
+}
+
+// NotificationForwardInfo identifies one stored notification about to be
+// sent to its SM-DP+. ICCID is lowercase hex and empty when the notification
+// metadata carries none. Kind is the stored notification kind, for example
+// "delete".
+type NotificationForwardInfo struct {
+	EID            string
+	SequenceNumber int64
+	Kind           string
+	ICCID          string
+	SMDPAddress    string
+}
+
+// selectBinding returns the binding for one delivery attempt of notification.
+func (f *notificationForward) selectBinding(ctx context.Context, notification storage.Notification) relay.NotificationBinding {
+	if f.binding == nil {
+		return relay.NotificationBindingASN1
+	}
+	binding := f.binding(ctx, NotificationForwardInfo{
+		EID:            notification.EID,
+		SequenceNumber: notification.SequenceNumber,
+		Kind:           notification.Kind,
+		ICCID:          notificationICCID(notification.Payload),
+		SMDPAddress:    pendingNotificationAddress(notification.Payload),
+	})
+	if binding == relay.NotificationBindingJSON {
+		return relay.NotificationBindingJSON
+	}
+	return relay.NotificationBindingASN1
 }
 
 func (f *notificationForward) prepare(notification storage.Notification) storage.Notification {
@@ -277,6 +309,7 @@ func (f *notificationForward) deliver(key string, notification storage.Notificat
 	}()
 	sent := false
 	attempts := notification.ForwardAttempts
+	binding := relay.NotificationBindingASN1
 	for {
 		if ctx.Err() != nil {
 			return
@@ -334,7 +367,8 @@ func (f *notificationForward) deliver(key string, notification storage.Notificat
 				f.recordFailure(ctx, notification, err, true)
 				return
 			}
-			if _, err := f.relay.HandleNotification(ctx, body); err != nil {
+			binding = f.selectBinding(ctx, notification)
+			if _, err := f.relay.HandleNotification(relay.WithNotificationBinding(ctx, binding), body); err != nil {
 				if ctx.Err() != nil {
 					return
 				}
@@ -359,6 +393,7 @@ func (f *notificationForward) deliver(key string, notification storage.Notificat
 					"eid", notification.EID,
 					"seq_number", notification.SequenceNumber,
 					"address", pendingNotificationAddress(notification.Payload),
+					"binding", string(binding),
 				)
 			}
 			return

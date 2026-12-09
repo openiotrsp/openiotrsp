@@ -1,0 +1,194 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+// BF3D { 30 { BF2F { 0C "example" }, 5F37 00 } }: an OtherSignedNotification.
+const jsonBindingNotificationHex = "bf3d12" + "3010" + "bf2f090c076578616d706c65" + "5f370100"
+
+func TestNotificationBindingFromContextDefaultsToASN1(t *testing.T) {
+	t.Parallel()
+
+	for name, ctx := range map[string]context.Context{
+		"background": context.Background(),
+		"asn1":       WithNotificationBinding(context.Background(), NotificationBindingASN1),
+		"unknown":    WithNotificationBinding(context.Background(), NotificationBinding("xml")),
+	} {
+		if got := NotificationBindingFromContext(ctx); got != NotificationBindingASN1 {
+			t.Fatalf("%s: binding = %q, want %q", name, got, NotificationBindingASN1)
+		}
+	}
+	if got := NotificationBindingFromContext(WithNotificationBinding(context.Background(), NotificationBindingJSON)); got != NotificationBindingJSON {
+		t.Fatalf("json: binding = %q, want %q", got, NotificationBindingJSON)
+	}
+}
+
+func TestHTTPTransportSendsHandleNotificationOverJSONBinding(t *testing.T) {
+	t.Parallel()
+
+	request := mustHex(t, jsonBindingNotificationHex)
+	pending := request[3:]
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != string(EndpointHandleNotification) {
+			t.Errorf("request path = %q, want %q", r.URL.Path, EndpointHandleNotification)
+		}
+		if got := r.Header.Get("Content-Type"); got != "application/json" {
+			t.Errorf("Content-Type = %q, want application/json", got)
+		}
+		if got := r.Header.Get("X-Admin-Protocol"); got != "gsma/rsp/v2.5.0" {
+			t.Errorf("X-Admin-Protocol = %q, want gsma/rsp/v2.5.0", got)
+		}
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if len(body) != 1 {
+			t.Errorf("request fields = %v, want only pendingNotification", body)
+		}
+		got, err := base64.StdEncoding.DecodeString(body["pendingNotification"])
+		if err != nil || !bytes.Equal(got, pending) {
+			t.Errorf("pendingNotification = %x (%v), want %x without the BF3D wrapper", got, err, pending)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+
+	ctx := WithNotificationBinding(context.Background(), NotificationBindingJSON)
+	response, err := (HTTPTransport{HTTPClient: server.Client()}).Post(ctx, server.URL, EndpointHandleNotification, request)
+	if err != nil {
+		t.Fatalf("Post() error = %v", err)
+	}
+	if !response.NoContent {
+		t.Fatalf("response = %#v, want NoContent", response)
+	}
+}
+
+func TestHTTPTransportJSONBindingOnlyAppliesToHandleNotification(t *testing.T) {
+	t.Parallel()
+
+	initRequest := mustHex(t, "bf398110830b6578616d706c652e636f6d8101ff")
+	initResponse := mustHex(t, "bf3981058003010203")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != es9ASN1Path || r.Header.Get("Content-Type") != es9ASN1MediaType {
+			t.Errorf("request = %s %q, want ASN.1 binding", r.URL.Path, r.Header.Get("Content-Type"))
+		}
+		responseBody, err := wrapRemoteProfileProvisioning(initResponse)
+		if err != nil {
+			t.Errorf("wrap response: %v", err)
+		}
+		_, _ = w.Write(responseBody)
+	}))
+	t.Cleanup(server.Close)
+
+	ctx := WithNotificationBinding(context.Background(), NotificationBindingJSON)
+	response, err := (HTTPTransport{HTTPClient: server.Client()}).Post(ctx, server.URL, EndpointInitiateAuthentication, initRequest)
+	if err != nil {
+		t.Fatalf("Post() error = %v", err)
+	}
+	if !bytes.Equal(response.Payload, initResponse) {
+		t.Fatalf("response payload = %x, want %x", response.Payload, initResponse)
+	}
+}
+
+func TestHTTPTransportHandleNotificationDefaultsToASN1Binding(t *testing.T) {
+	t.Parallel()
+
+	request := mustHex(t, jsonBindingNotificationHex)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != es9ASN1Path || r.Header.Get("Content-Type") != es9ASN1MediaType {
+			t.Errorf("request = %s %q, want ASN.1 binding", r.URL.Path, r.Header.Get("Content-Type"))
+		}
+		body, _ := io.ReadAll(r.Body)
+		want, _ := wrapRemoteProfileProvisioning(request)
+		if !bytes.Equal(body, want) {
+			t.Errorf("request body = %x, want %x", body, want)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+
+	response, err := (HTTPTransport{HTTPClient: server.Client()}).Post(context.Background(), server.URL, EndpointHandleNotification, request)
+	if err != nil || !response.NoContent {
+		t.Fatalf("Post() = %#v, %v, want NoContent", response, err)
+	}
+}
+
+func TestHTTPTransportJSONNotificationErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		status     int
+		body       string
+		wantStatus int
+		wantText   string
+	}{
+		{name: "client error is a StatusError", status: http.StatusBadRequest, body: "bad", wantStatus: http.StatusBadRequest},
+		{name: "failed execution status", status: http.StatusOK, body: `{"header":{"functionExecutionStatus":{"status":"Failed","statusCodeData":{"subjectCode":"8.1","reasonCode":"6.1"}}}}`, wantText: "status Failed (subject 8.1, reason 6.1)"},
+		{name: "invalid JSON body", status: http.StatusOK, body: "not json", wantText: "invalid SM-DP+ handleNotification JSON response"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			t.Cleanup(server.Close)
+
+			ctx := WithNotificationBinding(context.Background(), NotificationBindingJSON)
+			_, err := (HTTPTransport{HTTPClient: server.Client()}).Post(ctx, server.URL, EndpointHandleNotification, mustHex(t, jsonBindingNotificationHex))
+			if err == nil {
+				t.Fatal("Post() error = nil")
+			}
+			if tc.wantStatus != 0 {
+				var status *StatusError
+				if !errors.As(err, &status) || status.StatusCode != tc.wantStatus {
+					t.Fatalf("error = %v, want StatusError %d", err, tc.wantStatus)
+				}
+			}
+			if tc.wantText != "" && !strings.Contains(err.Error(), tc.wantText) {
+				t.Fatalf("error = %v, want %q", err, tc.wantText)
+			}
+		})
+	}
+}
+
+func TestHTTPTransportJSONNotificationAcceptsExecutedSuccess(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"header":{"functionExecutionStatus":{"status":"Executed-Success"}}}`)
+	}))
+	t.Cleanup(server.Close)
+
+	ctx := WithNotificationBinding(context.Background(), NotificationBindingJSON)
+	response, err := (HTTPTransport{HTTPClient: server.Client()}).Post(ctx, server.URL, EndpointHandleNotification, mustHex(t, jsonBindingNotificationHex))
+	if err != nil || !response.NoContent {
+		t.Fatalf("Post() = %#v, %v, want NoContent", response, err)
+	}
+}
+
+func TestHTTPTransportJSONNotificationRejectsNonHandleNotificationPayload(t *testing.T) {
+	t.Parallel()
+
+	ctx := WithNotificationBinding(context.Background(), NotificationBindingJSON)
+	for name, payload := range map[string]string{
+		"wrong tag":     "bf3b058003010203",
+		"two children":  "bf3d0780010181020202",
+		"empty wrapper": "bf3d00",
+	} {
+		if _, err := (HTTPTransport{}).Post(ctx, "example.invalid", EndpointHandleNotification, mustHex(t, payload)); err == nil {
+			t.Fatalf("%s: Post() error = nil", name)
+		}
+	}
+}

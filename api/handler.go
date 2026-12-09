@@ -197,6 +197,7 @@ type euiccDataResponse struct {
 	EUICCInfo1Base64        string            `json:"euiccInfo1Base64,omitempty"`
 	EUICCInfo2Base64        string            `json:"euiccInfo2Base64,omitempty"`
 	IPACapabilitiesBase64   string            `json:"ipaCapabilitiesBase64,omitempty"`
+	IPAFeatures             *ipaFeatures      `json:"ipaFeatures,omitempty"`
 	DeviceInfoBase64        string            `json:"deviceInfoBase64,omitempty"`
 	EUMCertificateBase64    string            `json:"eumCertificateBase64,omitempty"`
 	EUICCCertificateBase64  string            `json:"euiccCertificateBase64,omitempty"`
@@ -205,6 +206,27 @@ type euiccDataResponse struct {
 	RawPayloadBase64        string            `json:"rawPayloadBase64,omitempty"`
 	RulesAuthorisationTable string            `json:"rulesAuthorisationTableBase64,omitempty"`
 	UpdatedAt               time.Time         `json:"updatedAt"`
+}
+
+// ipaFeatures is the decoded RSP server path of SGP.32 IpaCapabilities. It is
+// omitted when IpaCapabilities is not stored or cannot be decoded.
+type ipaFeatures struct {
+	DirectRspServerCommunication   bool `json:"directRspServerCommunication"`
+	IndirectRspServerCommunication bool `json:"indirectRspServerCommunication"`
+}
+
+func newIPAFeatures(raw []byte) *ipaFeatures {
+	if len(raw) == 0 {
+		return nil
+	}
+	capabilities, err := protocolasn1.ParseIPACapabilities(raw)
+	if err != nil {
+		return nil
+	}
+	return &ipaFeatures{
+		DirectRspServerCommunication:   capabilities.Feature(protocolasn1.IPAFeatureDirectRspServerCommunication),
+		IndirectRspServerCommunication: capabilities.Feature(protocolasn1.IPAFeatureIndirectRspServerCommunication),
+	}
 }
 
 type resultResponse struct {
@@ -1062,6 +1084,7 @@ func newEUICCDataResponse(state storage.EUICCState, profiles []storage.ProfileSt
 		EUICCInfo1Base64:        encodeOptionalBase64(state.EUICCInfo1),
 		EUICCInfo2Base64:        encodeOptionalBase64(state.EUICCInfo2),
 		IPACapabilitiesBase64:   encodeOptionalBase64(state.IPACapabilities),
+		IPAFeatures:             newIPAFeatures(state.IPACapabilities),
 		DeviceInfoBase64:        encodeOptionalBase64(state.DeviceInfo),
 		EUMCertificateBase64:    encodeOptionalBase64(state.EUMCertificate),
 		EUICCCertificateBase64:  encodeOptionalBase64(state.EUICCCertificate),

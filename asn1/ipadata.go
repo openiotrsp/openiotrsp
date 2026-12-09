@@ -522,6 +522,30 @@ func subjectKeyIdentifiers(tlv *bertlv.TLV) [][]byte {
 	return out
 }
 
+// SGP.32 IpaCapabilities.ipaFeatures bit positions.
+const (
+	IPAFeatureDirectRspServerCommunication   = 0
+	IPAFeatureIndirectRspServerCommunication = 1
+)
+
+// ParseIPACapabilities decodes a stored SGP.32 IpaCapabilities TLV (tag A8).
+func ParseIPACapabilities(raw []byte) (*IPACapabilities, error) {
+	tlv, err := parseTLV(raw)
+	if err != nil {
+		return nil, err
+	}
+	if !tlv.Tag.Equal(tagIPACapabilities) {
+		return nil, fmt.Errorf("asn1: IpaCapabilities tag %s, want A8", tlv.Tag.String())
+	}
+	return unmarshalIPACapabilities(tlv)
+}
+
+// Feature reports whether ipaFeatures bit is set. Bits beyond the encoded
+// length are not set.
+func (c *IPACapabilities) Feature(bit int) bool {
+	return c != nil && bit >= 0 && bit < len(c.Features) && c.Features[bit]
+}
+
 func unmarshalIPACapabilities(tlv *bertlv.TLV) (*IPACapabilities, error) {
 	out := &IPACapabilities{Raw: cloneTLV(tlv)}
 	if child := tlv.First(bertlv.ContextSpecific.Primitive(0)); child != nil {

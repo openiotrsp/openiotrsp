@@ -698,3 +698,19 @@ Each entry must include:
 - Chosen reading: Encode the expanded arm as a universal SEQUENCE. `BF3D` contains `30 { BF2F, 5F37, euiccCertificate, eumCertificate }`. `BF2F` and `5F37` stay the bytes the eUICC signed. The SGP.32 compact arm `A1` is accepted only as ESipa input.
 - Rationale: `profileInstallationResult` is textually tagged `[55]`, so X.680 (02/2021) §29.2 does not apply automatic tagging and `otherSignedNotification` keeps the universal SEQUENCE tag. `A1` is not a valid encoding of this CHOICE. The v0.2.33 result (HTTP 204, MatchingID left bound) came from the SM-DP+ binding, not the tag: on a Telit SM-DP+, `30` notifications posted on the ES9+ ASN.1 binding returned 204 and were not applied, and so did `A1` notifications from v0.2.34. The same `30` notification posted on the ES9+ JSON binding (`/gsma/rsp2/es9plus/handleNotification`) released the MatchingID, and the next download to another EID authenticated and completed installation.
 - Whether `spec/SGP.33-1-IoT-eUICC-v1.2.docx` settled it: No.
+
+## ES9+' HandleNotification binding
+
+- Spec section: SGP.22 v2.7 §6 (the LPA uses either the JSON binding of §6.5 or the ASN.1 binding of §6.6), §6.6.1 `RemoteProfileProvisioningRequest` (includes `handleNotification`, tag `BF3D`), §6.3 (HTTP 204 is normal execution of a notification function). SGP.32 v1.3 §6: for ES9+' the eIM plays the LPA role, and the SM-DP+ SHOULD support both bindings on ES9+.
+- Ambiguity: Which binding the eIM uses for ES9+' HandleNotification, given that ASN.1 support on the SM-DP+ is SHOULD and HandleNotification has no response that would show whether the notification was applied.
+- Chosen reading: ASN.1 by default, the same binding as the rest of the relay. The embedding application may select the JSON binding per stored notification through `esipa.Handler.NotificationBinding`. JSON posts the PendingNotification TLV from inside BF3D, base64 encoded, as `pendingNotification`. HTTP 204, or a 2xx with no `functionExecutionStatus` or `Executed-Success`, is acceptance. Installation results relayed synchronously during an indirect download stay on ASN.1.
+- Rationale: A Telit SM-DP+ returned HTTP 204 for delete notifications posted on the ASN.1 binding and left the MatchingID bound, while the same notification posted on the JSON binding released it. The ASN.1 binding is valid, so it stays the default and the choice is left to the operator per notification.
+- Whether `spec/SGP.33-1-IoT-eUICC-v1.2.docx` settled it: No.
+
+## SGP.32 IpaCapabilities RSP server path
+
+- Spec section: SGP.32 v1.3 `IpaFeatures ::= BIT STRING { directRspServerCommunication(0), indirectRspServerCommunication(1), eimDownloadDataHandling(2), eimCtxParams1Generation(3), eimProfileMetadataVerification(4), minimizeEsipaBytes(5) }`.
+- Ambiguity: Whether the API should expose the IPA's RSP server path, and what to report when `IpaCapabilities` is absent or malformed.
+- Chosen reading: `GET /v1/devices/{eid}/euicc-data` reports bits 0 and 1 as `ipaFeatures.directRspServerCommunication` and `ipaFeatures.indirectRspServerCommunication`. A missing or undecodable `IpaCapabilities`, or a value whose tag is not `A8`, omits `ipaFeatures`. A missing `ipaFeatures` BIT STRING inside a valid `IpaCapabilities` reports both as false.
+- Rationale: In indirect mode the eIM is the IPA's path to the SM-DP+ for notifications, so an operator choice about ES9+' delivery applies only to such devices. Omitting the object keeps "unknown" distinct from "not supported".
+- Whether `spec/SGP.33-1-IoT-eUICC-v1.2.docx` settled it: No.
