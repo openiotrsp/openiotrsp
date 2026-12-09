@@ -605,8 +605,9 @@ func unwrapPendingNotification(root rawTLV) (rawTLV, bool, error) {
 // on the IPA message win; the rest come from stored eUICC state.
 //
 // The ES9+ CHOICE arm is a universal SEQUENCE (30), not context [1] (A1).
-// PendingNotification tags profileInstallationResult as [55], so X.680 §29.2
-// does not apply automatic tagging to the CHOICE.
+// SGP.22 v2.7 Annex H tags profileInstallationResult as [55], so ITU-T X.680
+// (02/2021) §29.2 does not apply automatic tagging to PendingNotification.
+// SGP.22 v2.7 §6.6.2.4 carries it inside HandleNotification (BF3D).
 func (f *notificationForward) expandCompactOtherSigned(ctx context.Context, eid string, compact rawTLV) ([]byte, error) {
 	children, err := readRawTLVs(compact.value)
 	if err != nil {

@@ -847,6 +847,9 @@ func assertExpandedOtherSigned(t *testing.T, posted, compact, euiccDER, eumDER [
 	if err != nil || len(pending) != 1 || !pending[0].tag.Equal(tagSequence) {
 		t.Fatalf("pending notification = %x, want one OtherSignedNotification SEQUENCE", root.value)
 	}
+	if root.value[0] != 0x30 {
+		t.Fatalf("pending notification tag = %#x, want 0x30", root.value[0])
+	}
 	fields, err := readRawTLVs(pending[0].value)
 	if err != nil || len(fields) != 4 {
 		t.Fatalf("OtherSignedNotification fields = %d (%x), want metadata, signature, two certificates", len(fields), pending[0].value)
