@@ -603,6 +603,10 @@ func unwrapPendingNotification(root rawTLV) (rawTLV, bool, error) {
 // SGP.32 CompactOtherSignedNotification. BF2F and 5F37 are the original
 // bytes. eidValue and euiccCiPKIdentifierToBeUsed are omitted. Certificates
 // on the IPA message win; the rest come from stored eUICC state.
+//
+// The ES9+ CHOICE arm is a universal SEQUENCE (30), not context [1] (A1).
+// PendingNotification tags profileInstallationResult as [55], so X.680 §29.2
+// does not apply automatic tagging to the CHOICE.
 func (f *notificationForward) expandCompactOtherSigned(ctx context.Context, eid string, compact rawTLV) ([]byte, error) {
 	children, err := readRawTLVs(compact.value)
 	if err != nil {
