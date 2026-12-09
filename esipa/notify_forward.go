@@ -550,9 +550,9 @@ func normalizeNotificationHost(value string) string {
 // es9HandleNotificationBody builds the ES9+ HandleNotification body, tag BF3D.
 // The ESipa pendingNotification [0] arm is not included. A compact
 // other-signed notification is expanded to SGP.22 OtherSignedNotification
-// first. The expanded arm is context [1]: NotificationMetadata and the eUICC
-// signature are copied byte for byte, and the eUICC and EUM certificates are
-// appended under that tag. The stored payload is not modified.
+// first: NotificationMetadata and the eUICC signature are copied byte for
+// byte, and the eUICC and EUM certificates are appended. The stored payload
+// is not modified.
 func (f *notificationForward) es9HandleNotificationBody(ctx context.Context, notification storage.Notification) ([]byte, error) {
 	root, n, err := readRawTLV(notification.Payload)
 	if err != nil {
@@ -604,8 +604,10 @@ func unwrapPendingNotification(root rawTLV) (rawTLV, bool, error) {
 // bytes. eidValue and euiccCiPKIdentifierToBeUsed are omitted. Certificates
 // on the IPA message win; the rest come from stored eUICC state.
 //
-// The ES9+ CHOICE arm is context [1]. That tag replaces the universal
-// SEQUENCE tag, so the A1 value is BF2F, 5F37, and the two certificates.
+// The ES9+ CHOICE arm is a universal SEQUENCE (30), not context [1] (A1).
+// SGP.22 v2.7 Annex H tags profileInstallationResult as [55], so ITU-T X.680
+// (02/2021) §29.2 does not apply automatic tagging to PendingNotification.
+// SGP.22 v2.7 §6.6.2.4 carries it inside HandleNotification (BF3D).
 func (f *notificationForward) expandCompactOtherSigned(ctx context.Context, eid string, compact rawTLV) ([]byte, error) {
 	children, err := readRawTLVs(compact.value)
 	if err != nil {
@@ -665,7 +667,7 @@ func (f *notificationForward) expandCompactOtherSigned(ctx context.Context, eid 
 	content = append(content, signature.raw...)
 	content = append(content, euicc...)
 	content = append(content, eum...)
-	return encodeTLV(bertlv.ContextSpecific.Constructed(1), content)
+	return encodeTLV(tagSequence, content)
 }
 
 func (f *notificationForward) notificationCertificates(ctx context.Context, eid string) ([]byte, []byte, error) {

@@ -844,12 +844,15 @@ func assertExpandedOtherSigned(t *testing.T, posted, compact, euiccDER, eumDER [
 		t.Fatalf("ES9+ body = %x, want one BF3D", posted)
 	}
 	pending, err := readRawTLVs(root.value)
-	if err != nil || len(pending) != 1 || !pending[0].tag.Equal(bertlv.ContextSpecific.Constructed(1)) {
-		t.Fatalf("pending notification = %x, want CHOICE [1] (A1), not a universal SEQUENCE", root.value)
+	if err != nil || len(pending) != 1 || !pending[0].tag.Equal(tagSequence) {
+		t.Fatalf("pending notification = %x, want one OtherSignedNotification SEQUENCE", root.value)
+	}
+	if root.value[0] != 0x30 {
+		t.Fatalf("pending notification tag = %#x, want 0x30", root.value[0])
 	}
 	fields, err := readRawTLVs(pending[0].value)
-	if err != nil || len(fields) != 4 || fields[0].tag.Equal(tagSequence) {
-		t.Fatalf("OtherSignedNotification fields = %d (%x), want BF2F, 5F37, and two certificates directly under A1", len(fields), pending[0].value)
+	if err != nil || len(fields) != 4 {
+		t.Fatalf("OtherSignedNotification fields = %d (%x), want metadata, signature, two certificates", len(fields), pending[0].value)
 	}
 	source, n, err := readRawTLV(compact)
 	if err != nil || n != len(compact) {
