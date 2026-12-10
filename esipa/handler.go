@@ -127,6 +127,14 @@ type Handler struct {
 	// not forwarded. Comparison is case-insensitive. Set this before Start or
 	// the first notification.
 	LocalNotificationAddresses []string
+	// NotificationBinding, when set, is called before each ES9+'
+	// HandleNotification delivery of a stored notification and selects the
+	// SGP.22 binding for that attempt. Nil, or a value other than
+	// relay.NotificationBindingJSON, uses the ASN.1 binding. A panic is
+	// recovered and that attempt uses ASN.1. Installation results relayed
+	// during an indirect download always use ASN.1. Set this before Start or
+	// the first notification.
+	NotificationBinding func(ctx context.Context, notification NotificationForwardInfo) relay.NotificationBinding
 	// notificationRetryBase is the first delay after a failed ES9+' delivery.
 	// Zero uses the default of one second. Later attempts double until a cap.
 	notificationRetryBase time.Duration
@@ -315,6 +323,11 @@ func handleRelay(ctx context.Context, store storage.Store, tenantID storage.Tena
 		payload, err = expandCompactNotification(relayService, payload)
 		if err == nil {
 			relayed, err = relayService.HandleNotification(ctx, payload)
+			if err != nil {
+				logNotificationReply(logger, relay.NotificationReplyFromError(err), false, "path", "indirect_installation")
+			} else {
+				logNotificationReply(logger, relayed.NonCompliantReply, true, "path", "indirect_installation")
+			}
 		}
 	default:
 		err = fmt.Errorf("%w: %s", errUnsupportedMessage, request.Message.Raw.Tag.String())

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"strconv"
@@ -54,6 +55,7 @@ type notificationForward struct {
 	retryBase time.Duration
 	logger    *slog.Logger
 	baseCtx   context.Context
+	binding   func(context.Context, NotificationForwardInfo) relay.NotificationBinding
 
 	mu       sync.Mutex
 	inflight map[string]struct{}
@@ -113,9 +115,55 @@ func (h *Handler) notificationForwarder() *notificationForward {
 		retryBase: h.notificationRetryBase,
 		logger:    h.Logger,
 		baseCtx:   ctx,
+		binding:   h.NotificationBinding,
 		inflight:  map[string]struct{}{},
 	}
 	return h.forwardState
+}
+
+// NotificationForwardInfo identifies one stored notification about to be
+// sent to its SM-DP+. ICCID is lowercase hex and empty when the notification
+// metadata carries none. Kind is the stored notification kind, for example
+// "delete".
+type NotificationForwardInfo struct {
+	EID            string
+	SequenceNumber int64
+	Kind           string
+	ICCID          string
+	SMDPAddress    string
+}
+
+// selectBinding returns the binding for one delivery attempt of notification.
+// A panic in the hook is recovered and the attempt uses ASN.1.
+func (f *notificationForward) selectBinding(ctx context.Context, notification storage.Notification) (binding relay.NotificationBinding) {
+	if f.binding == nil {
+		return relay.NotificationBindingASN1
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logger := f.logger
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.Error("notification binding hook panicked",
+				"eid", notification.EID,
+				"seq_number", notification.SequenceNumber,
+				"panic", fmt.Sprint(recovered),
+			)
+			binding = relay.NotificationBindingASN1
+		}
+	}()
+	binding = f.binding(ctx, NotificationForwardInfo{
+		EID:            notification.EID,
+		SequenceNumber: notification.SequenceNumber,
+		Kind:           notification.Kind,
+		ICCID:          notificationICCID(notification.Payload),
+		SMDPAddress:    pendingNotificationAddress(notification.Payload),
+	})
+	if binding == relay.NotificationBindingJSON {
+		return relay.NotificationBindingJSON
+	}
+	return relay.NotificationBindingASN1
 }
 
 func (f *notificationForward) prepare(notification storage.Notification) storage.Notification {
@@ -277,6 +325,7 @@ func (f *notificationForward) deliver(key string, notification storage.Notificat
 	}()
 	sent := false
 	attempts := notification.ForwardAttempts
+	binding := relay.NotificationBindingASN1
 	for {
 		if ctx.Err() != nil {
 			return
@@ -334,10 +383,13 @@ func (f *notificationForward) deliver(key string, notification storage.Notificat
 				f.recordFailure(ctx, notification, err, true)
 				return
 			}
-			if _, err := f.relay.HandleNotification(ctx, body); err != nil {
+			binding = f.selectBinding(ctx, notification)
+			response, err := f.relay.HandleNotification(relay.WithNotificationBinding(ctx, binding), body)
+			if err != nil {
 				if ctx.Err() != nil {
 					return
 				}
+				f.logNonCompliantReply(notification, binding, relay.NotificationReplyFromError(err), false)
 				permanent := permanentForwardError(err) || attempts+1 >= maxNotificationForwardAttempts
 				f.recordFailure(ctx, notification, err, permanent)
 				if permanent || !f.sleep(ctx, f.delay(attempts+1)) {
@@ -345,6 +397,7 @@ func (f *notificationForward) deliver(key string, notification storage.Notificat
 				}
 				continue
 			}
+			f.logNonCompliantReply(notification, binding, response.NonCompliantReply, true)
 			sent = true
 		}
 		err = f.store.FinishNotificationForward(context.WithoutCancel(ctx), f.tenantID, storage.NotificationForwardUpdate{
@@ -359,6 +412,7 @@ func (f *notificationForward) deliver(key string, notification storage.Notificat
 					"eid", notification.EID,
 					"seq_number", notification.SequenceNumber,
 					"address", pendingNotificationAddress(notification.Payload),
+					"binding", string(binding),
 				)
 			}
 			return
@@ -473,6 +527,37 @@ func (f *notificationForward) logStopped(notification storage.Notification, caus
 		"attempts", attempts,
 		"error", cause,
 	)
+}
+
+func (f *notificationForward) logNonCompliantReply(notification storage.Notification, binding relay.NotificationBinding, reply *relay.NotificationReply, delivered bool) {
+	if f == nil {
+		return
+	}
+	logNotificationReply(f.logger, reply, delivered,
+		"eid", notification.EID,
+		"seq_number", notification.SequenceNumber,
+		"address", pendingNotificationAddress(notification.Payload),
+		"binding", string(binding),
+	)
+}
+
+// logNotificationReply records an SM-DP+ HandleNotification reply that was not
+// the empty HTTP 204 SGP.22 §6.3 requires, as per-SM-DP+ evidence. delivered
+// reports whether the notification was accepted despite that reply.
+func logNotificationReply(logger *slog.Logger, reply *relay.NotificationReply, delivered bool, attrs ...any) {
+	if reply == nil {
+		return
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Warn("SM-DP+ notification reply is not an empty 204", append(attrs,
+		"delivered", delivered,
+		"http_status", reply.HTTPStatus,
+		"execution_status", reply.ExecutionStatus,
+		"subject_code", reply.SubjectCode,
+		"reason_code", reply.ReasonCode,
+	)...)
 }
 
 func (f *notificationForward) logSkipped(notification storage.Notification, high int64) {

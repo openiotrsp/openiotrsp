@@ -5,7 +5,9 @@ package relay
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -36,6 +38,9 @@ const (
 	defaultAdminProtocolVersion = "2.5.0"
 	es9ASN1Path                 = "/gsma/rsp2/asn1"
 	es9ASN1MediaType            = "application/x-gsma-rsp-asn1"
+	es9JSONMediaType            = "application/json"
+	es9JSONExecutedSuccess      = "Executed-Success"
+	es9JSONExecutedWithWarning  = "Executed-WithWarning"
 )
 
 var (
@@ -48,6 +53,7 @@ var (
 	tagSMDPAddress               = bertlv.ContextSpecific.Primitive(3)
 	tagUTF8                      = bertlv.Universal.Primitive(12)
 	tagInitiateAuthentication    = bertlv.ContextSpecific.Constructed(57)
+	tagHandleNotification        = bertlv.ContextSpecific.Constructed(61)
 	tagEUICCInfo1                = bertlv.ContextSpecific.Constructed(32)
 	tagRemoteProfileProvisioning = byte(0xa2)
 )
@@ -56,6 +62,68 @@ var (
 type Response struct {
 	Payload   []byte
 	NoContent bool
+	// NonCompliantReply is set when the SM-DP+ accepted a HandleNotification
+	// with a reply other than the empty HTTP 204 that SGP.22 §6.3 requires.
+	NonCompliantReply *NotificationReply
+}
+
+// NotificationReply describes an SM-DP+ reply to HandleNotification. The
+// execution status and codes come from a JSON binding response header.
+type NotificationReply struct {
+	HTTPStatus      int
+	ExecutionStatus string
+	SubjectCode     string
+	ReasonCode      string
+}
+
+// NotificationStatusError is a 2xx JSON HandleNotification reply whose
+// functionExecutionStatus is not a delivered status, such as Failed or Expired.
+type NotificationStatusError struct {
+	Reply NotificationReply
+}
+
+func (e *NotificationStatusError) Error() string {
+	return fmt.Sprintf("relay: SM-DP+ handleNotification status %s (subject %s, reason %s)",
+		e.Reply.ExecutionStatus, e.Reply.SubjectCode, e.Reply.ReasonCode)
+}
+
+// NotificationReplyError is a 2xx HandleNotification reply whose body could
+// not be parsed.
+type NotificationReplyError struct {
+	HTTPStatus int
+	Err        error
+}
+
+func (e *NotificationReplyError) Error() string { return e.Err.Error() }
+
+func (e *NotificationReplyError) Unwrap() error { return e.Err }
+
+// NotificationReplyFromError returns the SM-DP+ reply behind a failed
+// HandleNotification, or nil when no reply was received. Codes are read from
+// an error body that carries a JSON functionExecutionStatus.
+func NotificationReplyFromError(err error) *NotificationReply {
+	var execution *NotificationStatusError
+	if errors.As(err, &execution) {
+		reply := execution.Reply
+		return &reply
+	}
+	var unparsed *NotificationReplyError
+	if errors.As(err, &unparsed) {
+		return &NotificationReply{HTTPStatus: unparsed.HTTPStatus}
+	}
+	var status *StatusError
+	if !errors.As(err, &status) {
+		return nil
+	}
+	reply := &NotificationReply{HTTPStatus: status.StatusCode}
+	var body es9JSONResponse
+	if json.Unmarshal([]byte(status.Body), &body) == nil {
+		execution := body.Header.FunctionExecutionStatus
+		reply.ExecutionStatus = execution.Status
+		reply.SubjectCode = execution.StatusCodeData.SubjectCode
+		reply.ReasonCode = execution.StatusCodeData.ReasonCode
+	}
+	return reply
 }
 
 // Transport posts an already-formed ES9+ request to an SM-DP+ endpoint.
@@ -261,9 +329,41 @@ func (e *StatusError) Error() string {
 	return fmt.Sprintf("relay: SM-DP+ returned %s: %s", status, strings.TrimSpace(e.Body))
 }
 
+// NotificationBinding is the SGP.22 ES9+ HTTP binding used for one
+// HandleNotification request.
+type NotificationBinding string
+
+const (
+	// NotificationBindingASN1 posts A2 { BF3D } to /gsma/rsp2/asn1 (SGP.22 §6.6).
+	NotificationBindingASN1 NotificationBinding = "asn1"
+	// NotificationBindingJSON posts {"pendingNotification": base64} to
+	// /gsma/rsp2/es9plus/handleNotification (SGP.22 §6.5).
+	NotificationBindingJSON NotificationBinding = "json"
+)
+
+type notificationBindingKey struct{}
+
+// WithNotificationBinding returns a context that selects binding for a
+// HandleNotification sent with it.
+func WithNotificationBinding(ctx context.Context, binding NotificationBinding) context.Context {
+	return context.WithValue(ctx, notificationBindingKey{}, binding)
+}
+
+// NotificationBindingFromContext returns the binding selected on ctx. A
+// context without one selects NotificationBindingASN1.
+func NotificationBindingFromContext(ctx context.Context) NotificationBinding {
+	if ctx != nil {
+		if binding, ok := ctx.Value(notificationBindingKey{}).(NotificationBinding); ok && binding == NotificationBindingJSON {
+			return NotificationBindingJSON
+		}
+	}
+	return NotificationBindingASN1
+}
+
 // HTTPTransport posts raw relay payloads using the SGP.22 ES9+ ASN.1 HTTP
 // binding and euicc-go's HTTP client configuration so the SGP.26 CI root bundle
-// is trusted.
+// is trusted. A HandleNotification whose context selects
+// NotificationBindingJSON uses the SGP.22 JSON binding instead.
 type HTTPTransport struct {
 	HTTPClient           *http.Client
 	AdminProtocolVersion string
@@ -271,7 +371,10 @@ type HTTPTransport struct {
 
 // Post sends a raw ES9+ function message to smdpAddress using the ASN.1
 // RemoteProfileProvisioningRequest wrapper required by SGP.22.
-func (t HTTPTransport) Post(ctx context.Context, smdpAddress string, _ Endpoint, payload []byte) (Response, error) {
+func (t HTTPTransport) Post(ctx context.Context, smdpAddress string, endpoint Endpoint, payload []byte) (Response, error) {
+	if endpoint == EndpointHandleNotification && NotificationBindingFromContext(ctx) == NotificationBindingJSON {
+		return t.postJSONNotification(ctx, smdpAddress, payload)
+	}
 	target, err := endpointURL(smdpAddress)
 	if err != nil {
 		return Response{}, err
@@ -280,54 +383,162 @@ func (t HTTPTransport) Post(ctx context.Context, smdpAddress string, _ Endpoint,
 	if err != nil {
 		return Response{}, err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(requestPayload))
+	status, body, err := t.do(ctx, target, es9ASN1MediaType, requestPayload)
 	if err != nil {
 		return Response{}, err
 	}
-	request.Header = t.header()
+	if status == http.StatusNoContent {
+		return Response{NoContent: true}, nil
+	}
+	responsePayload, err := unwrapRemoteProfileProvisioning(body)
+	if err != nil {
+		if endpoint == EndpointHandleNotification {
+			return Response{}, &NotificationReplyError{HTTPStatus: status, Err: err}
+		}
+		return Response{}, err
+	}
+	response := Response{Payload: responsePayload}
+	if endpoint == EndpointHandleNotification {
+		response.NonCompliantReply = &NotificationReply{HTTPStatus: status}
+	}
+	return response, nil
+}
+
+// postJSONNotification sends ES9+.HandleNotification over the SGP.22 JSON
+// binding with the base64 PendingNotification from inside BF3D. The function
+// has no output data (SGP.22 §5.6.4), so an empty 204 is success. Any other
+// 2xx is also delivered, and reported as NonCompliantReply, when its body is
+// empty or its functionExecutionStatus is absent, Executed-Success or
+// Executed-WithWarning; resending would only duplicate the notification.
+func (t HTTPTransport) postJSONNotification(ctx context.Context, smdpAddress string, payload []byte) (Response, error) {
+	pending, err := pendingNotificationFromHandleNotification(payload)
+	if err != nil {
+		return Response{}, err
+	}
+	base, err := smdpBaseURL(smdpAddress)
+	if err != nil {
+		return Response{}, err
+	}
+	requestBody, err := json.Marshal(es9JSONHandleNotificationRequest{
+		PendingNotification: base64.StdEncoding.EncodeToString(pending),
+	})
+	if err != nil {
+		return Response{}, err
+	}
+	target := base.JoinPath(strings.TrimPrefix(string(EndpointHandleNotification), "/"))
+	status, body, err := t.do(ctx, target, es9JSONMediaType, requestBody)
+	if err != nil {
+		return Response{}, err
+	}
+	if status == http.StatusNoContent {
+		return Response{NoContent: true}, nil
+	}
+	reply := &NotificationReply{HTTPStatus: status}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return Response{NoContent: true, NonCompliantReply: reply}, nil
+	}
+	var response es9JSONResponse
+	if err := json.Unmarshal(body, &response); err != nil {
+		return Response{}, &NotificationReplyError{HTTPStatus: status, Err: fmt.Errorf("relay: invalid SM-DP+ handleNotification JSON response: %w", err)}
+	}
+	execution := response.Header.FunctionExecutionStatus
+	reply.ExecutionStatus = execution.Status
+	reply.SubjectCode = execution.StatusCodeData.SubjectCode
+	reply.ReasonCode = execution.StatusCodeData.ReasonCode
+	switch execution.Status {
+	case "", es9JSONExecutedSuccess, es9JSONExecutedWithWarning:
+		return Response{NoContent: true, NonCompliantReply: reply}, nil
+	}
+	return Response{}, &NotificationStatusError{Reply: *reply}
+}
+
+// do posts body and returns the HTTP status and response body. A status above
+// 299 is returned as *StatusError.
+func (t HTTPTransport) do(ctx context.Context, target *url.URL, contentType string, body []byte) (int, []byte, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	request.Header = t.header(contentType)
 	client := t.HTTPClient
 	if client == nil {
 		client = driver.NewHTTPClient(slog.Default(), 60*time.Second)
 	}
 	httpResponse, err := client.Do(request)
 	if err != nil {
-		return Response{}, err
+		return 0, nil, err
 	}
 	defer func() {
 		_ = httpResponse.Body.Close()
 	}()
 	if httpResponse.StatusCode == http.StatusNoContent {
-		return Response{NoContent: true}, nil
+		return http.StatusNoContent, nil, nil
 	}
-	body, err := io.ReadAll(httpResponse.Body)
+	responseBody, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return Response{}, err
+		return 0, nil, err
 	}
 	if httpResponse.StatusCode > 299 {
-		return Response{}, &StatusError{
+		return 0, nil, &StatusError{
 			StatusCode: httpResponse.StatusCode,
 			Status:     httpResponse.Status,
-			Body:       string(body),
+			Body:       string(responseBody),
 		}
 	}
-	responsePayload, err := unwrapRemoteProfileProvisioning(body)
-	if err != nil {
-		return Response{}, err
-	}
-	return Response{Payload: responsePayload}, nil
+	return httpResponse.StatusCode, responseBody, nil
 }
 
-func (t HTTPTransport) header() http.Header {
+func (t HTTPTransport) header(contentType string) http.Header {
 	version := strings.TrimSpace(t.AdminProtocolVersion)
 	if version == "" {
 		version = defaultAdminProtocolVersion
 	}
 	header := (&euichttp.Client{AdminProtocolVersion: version}).Header()
-	header.Set("Content-Type", es9ASN1MediaType)
+	header.Set("Content-Type", contentType)
 	return header
 }
 
+type es9JSONHandleNotificationRequest struct {
+	PendingNotification string `json:"pendingNotification"`
+}
+
+type es9JSONResponse struct {
+	Header struct {
+		FunctionExecutionStatus struct {
+			Status         string `json:"status"`
+			StatusCodeData struct {
+				SubjectCode string `json:"subjectCode"`
+				ReasonCode  string `json:"reasonCode"`
+			} `json:"statusCodeData"`
+		} `json:"functionExecutionStatus"`
+	} `json:"header"`
+}
+
+// pendingNotificationFromHandleNotification returns the one PendingNotification
+// TLV inside an ES9+ HandleNotification (BF3D).
+func pendingNotificationFromHandleNotification(payload []byte) ([]byte, error) {
+	tag, content, err := tlvContent(payload)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(tag, tagHandleNotification) {
+		return nil, fmt.Errorf("relay: handleNotification tag %x, want bf3d", tag)
+	}
+	if _, _, err := tlvContent(content); err != nil {
+		return nil, fmt.Errorf("relay: handleNotification must contain one PendingNotification: %w", err)
+	}
+	return cloneBytes(content), nil
+}
+
 func endpointURL(smdpAddress string) (*url.URL, error) {
+	base, err := smdpBaseURL(smdpAddress)
+	if err != nil {
+		return nil, err
+	}
+	return base.JoinPath(strings.TrimPrefix(es9ASN1Path, "/")), nil
+}
+
+func smdpBaseURL(smdpAddress string) (*url.URL, error) {
 	raw := strings.TrimSpace(smdpAddress)
 	if raw == "" {
 		return nil, errMissingSMDPAddress
@@ -342,7 +553,7 @@ func endpointURL(smdpAddress string) (*url.URL, error) {
 	if base.Host == "" {
 		return nil, fmt.Errorf("relay: invalid SM-DP+ address %q", smdpAddress)
 	}
-	return base.JoinPath(strings.TrimPrefix(es9ASN1Path, "/")), nil
+	return base, nil
 }
 
 func wrapRemoteProfileProvisioning(payload []byte) ([]byte, error) {
