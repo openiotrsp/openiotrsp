@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -164,6 +165,53 @@ func TestHTTPTransportJSONNotificationErrors(t *testing.T) {
 				t.Fatalf("error = %v, want %q", err, tc.wantText)
 			}
 		})
+	}
+}
+
+func TestNotificationReplyFromError(t *testing.T) {
+	t.Parallel()
+
+	failed := `{"header":{"functionExecutionStatus":{"status":"Failed","statusCodeData":{"subjectCode":"8.1","reasonCode":"6.1"}}}}`
+	for _, tc := range []struct {
+		name string
+		err  error
+		want *NotificationReply
+	}{
+		{name: "no reply", err: errors.New("dial tcp: connection refused")},
+		{name: "execution status", err: fmt.Errorf("wrapped: %w", &NotificationStatusError{Reply: NotificationReply{HTTPStatus: 200, ExecutionStatus: "Expired", SubjectCode: "8.1", ReasonCode: "6.1"}}),
+			want: &NotificationReply{HTTPStatus: 200, ExecutionStatus: "Expired", SubjectCode: "8.1", ReasonCode: "6.1"}},
+		{name: "status with JSON body", err: &StatusError{StatusCode: 400, Body: failed},
+			want: &NotificationReply{HTTPStatus: 400, ExecutionStatus: "Failed", SubjectCode: "8.1", ReasonCode: "6.1"}},
+		{name: "status with text body", err: &StatusError{StatusCode: 503, Body: "down"},
+			want: &NotificationReply{HTTPStatus: 503}},
+	} {
+		got := NotificationReplyFromError(tc.err)
+		switch {
+		case tc.want == nil && got != nil:
+			t.Fatalf("%s: reply = %#v, want nil", tc.name, got)
+		case tc.want != nil && (got == nil || *got != *tc.want):
+			t.Fatalf("%s: reply = %#v, want %#v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestHTTPTransportJSONNotificationFailedIsStatusError(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"header":{"functionExecutionStatus":{"status":"Failed","statusCodeData":{"subjectCode":"8.1","reasonCode":"6.1"}}}}`)
+	}))
+	t.Cleanup(server.Close)
+
+	ctx := WithNotificationBinding(context.Background(), NotificationBindingJSON)
+	_, err := (HTTPTransport{HTTPClient: server.Client()}).Post(ctx, server.URL, EndpointHandleNotification, mustHex(t, jsonBindingNotificationHex))
+	var execution *NotificationStatusError
+	if !errors.As(err, &execution) {
+		t.Fatalf("error = %v, want *NotificationStatusError", err)
+	}
+	want := NotificationReply{HTTPStatus: http.StatusOK, ExecutionStatus: "Failed", SubjectCode: "8.1", ReasonCode: "6.1"}
+	if execution.Reply != want {
+		t.Fatalf("reply = %#v, want %#v", execution.Reply, want)
 	}
 }
 

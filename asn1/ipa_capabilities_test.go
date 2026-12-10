@@ -2,6 +2,7 @@ package asn1
 
 import (
 	"encoding/hex"
+	"strings"
 	"testing"
 )
 
@@ -42,19 +43,19 @@ func TestParseIPACapabilitiesFeatures(t *testing.T) {
 func TestParseIPACapabilitiesRejects(t *testing.T) {
 	t.Parallel()
 
-	for name, raw := range map[string]string{
-		"empty":                "",
-		"wrong tag":            "a904800202fc",
-		"unused count above 7": "a803800108",
-		"non-zero padding":     "a80480020641",
-		"truncated":            "a80580020640",
+	for name, tc := range map[string]struct{ raw, wantText string }{
+		"empty":                {raw: "", wantText: "empty BER-TLV input"},
+		"wrong tag":            {raw: "a904800202fc", wantText: "want A8"},
+		"unused count above 7": {raw: "a803800108", wantText: "invalid BIT STRING unused-bit count"},
+		"non-zero padding":     {raw: "a80480020641", wantText: "non-zero BIT STRING padding bits"},
+		"truncated":            {raw: "a80580020640", wantText: "truncated BER-TLV input"},
 	} {
-		value, err := hex.DecodeString(raw)
+		value, err := hex.DecodeString(tc.raw)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ParseIPACapabilities(value); err == nil {
-			t.Fatalf("%s: ParseIPACapabilities(%s) error = nil", name, raw)
+		if _, err := ParseIPACapabilities(value); err == nil || !strings.Contains(err.Error(), tc.wantText) {
+			t.Fatalf("%s: ParseIPACapabilities(%s) error = %v, want %q", name, tc.raw, err, tc.wantText)
 		}
 	}
 }

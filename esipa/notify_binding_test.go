@@ -135,9 +135,112 @@ func TestForwardNotificationRetries5xx(t *testing.T) {
 	handler := newForwardHandler(store, transport, nil)
 	handler.notificationRetryBase = time.Millisecond
 
+	var logs lockedBuffer
+	handler.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+
 	handleTLV(t, ctx, handler, marshalTLV(t, esipaNotification(pending)))
 	waitNotificationCalls(t, transport, 2)
 	waitForwarded(t, ctx, store, eidKey, 57)
+	if calls := notificationCalls(transport); calls != 2 {
+		t.Fatalf("ES9+ HandleNotification calls = %d, want 2 (one 503, one retry)", calls)
+	}
+	for _, want := range []string{"delivered=false", "http_status=503"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("log = %s, want %s", logs.String(), want)
+		}
+	}
+}
+
+func TestForwardNotificationLogsErrorReplyCodes(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := memory.New()
+	eid := testEID(0xD7)
+	eidKey := hex.EncodeToString(eid)
+	registerForwardDevice(t, ctx, store, eidKey)
+	pending := signedDeleteNotification(t, eid, 58, deleteNotificationAddress)
+
+	transport := notificationTransport()
+	transport.hook = func(_ context.Context, endpoint relay.Endpoint) error {
+		if endpoint != relay.EndpointHandleNotification {
+			return nil
+		}
+		return &relay.StatusError{StatusCode: 400, Status: "400 Bad Request",
+			Body: `{"header":{"functionExecutionStatus":{"status":"Failed","statusCodeData":{"subjectCode":"8.1","reasonCode":"6.1"}}}}`}
+	}
+	var logs lockedBuffer
+	handler := newForwardHandler(store, transport, nil)
+	handler.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+
+	handleTLV(t, ctx, handler, marshalTLV(t, esipaNotification(pending)))
+	waitNotificationCalls(t, transport, 1)
+	waitForLog(t, &logs, `msg="SM-DP+ notification reply is not an empty 204"`)
+	for _, want := range []string{"seq_number=58", "delivered=false", "http_status=400", "execution_status=Failed", "subject_code=8.1", "reason_code=6.1"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("log = %s, want %s", logs.String(), want)
+		}
+	}
+}
+
+func TestIndirectInstallationLogsNonCompliantReply(t *testing.T) {
+	t.Parallel()
+
+	fx := startIndirectDownload(t, 0x2A, bytes.Repeat([]byte{0x2A}, 16))
+	fx.transport.responses[relay.EndpointHandleNotification] = relay.Response{
+		NoContent:         true,
+		NonCompliantReply: &relay.NotificationReply{HTTPStatus: 200, ExecutionStatus: "Executed-WithWarning", SubjectCode: "8.1", ReasonCode: "3.1"},
+	}
+	var logs lockedBuffer
+	fx.handler.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+
+	response := handleTLV(t, fx.ctx, fx.handler, compactInstall(t, fx.smdpTx, compactSuccess(compactAidOf(fx.aid))))
+	assertEmptyNotification(t, response)
+	for _, want := range []string{`msg="SM-DP+ notification reply is not an empty 204"`, "path=indirect_installation", "delivered=true", "execution_status=Executed-WithWarning", "reason_code=3.1"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("log = %s, want %s", logs.String(), want)
+		}
+	}
+}
+
+// Not parallel: it replaces the process default logger.
+func TestForwardNotificationBindingHookPanicWithoutLoggerUsesDefault(t *testing.T) {
+	var logs lockedBuffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	ctx := context.Background()
+	store := memory.New()
+	eid := testEID(0xD8)
+	eidKey := hex.EncodeToString(eid)
+	registerForwardDevice(t, ctx, store, eidKey)
+	pending := signedDeleteNotification(t, eid, 59, deleteNotificationAddress)
+	transport := notificationTransport()
+	handler := newForwardHandler(store, transport, nil)
+	handler.Logger = nil
+	handler.NotificationBinding = func(context.Context, NotificationForwardInfo) relay.NotificationBinding {
+		panic("hook failed")
+	}
+
+	handleTLV(t, ctx, handler, marshalTLV(t, esipaNotification(pending)))
+	waitForwarded(t, ctx, store, eidKey, 59)
+	for _, want := range []string{"level=ERROR", `msg="notification binding hook panicked"`, "seq_number=59"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("default log = %s, want %s", logs.String(), want)
+		}
+	}
+}
+
+func waitForLog(t *testing.T, logs *lockedBuffer, want string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(logs.String(), want) {
+		if time.Now().After(deadline) {
+			t.Fatalf("log = %s, want %s", logs.String(), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func TestPermanentForwardErrorStatusClasses(t *testing.T) {
@@ -236,7 +339,7 @@ func TestForwardNotificationLogsNonCompliantReply(t *testing.T) {
 	waitForwarded(t, ctx, store, eidKey, 55)
 
 	got := logs.String()
-	for _, want := range []string{`msg="SM-DP+ notification reply is not an empty 204"`, "http_status=200", "execution_status=Executed-WithWarning", "subject_code=8.1", "reason_code=3.1"} {
+	for _, want := range []string{`msg="SM-DP+ notification reply is not an empty 204"`, "delivered=true", "http_status=200", "execution_status=Executed-WithWarning", "subject_code=8.1", "reason_code=3.1"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("log = %s, want %s", got, want)
 		}

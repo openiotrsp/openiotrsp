@@ -76,6 +76,41 @@ type NotificationReply struct {
 	ReasonCode      string
 }
 
+// NotificationStatusError is a 2xx JSON HandleNotification reply whose
+// functionExecutionStatus is not a delivered status, such as Failed or Expired.
+type NotificationStatusError struct {
+	Reply NotificationReply
+}
+
+func (e *NotificationStatusError) Error() string {
+	return fmt.Sprintf("relay: SM-DP+ handleNotification status %s (subject %s, reason %s)",
+		e.Reply.ExecutionStatus, e.Reply.SubjectCode, e.Reply.ReasonCode)
+}
+
+// NotificationReplyFromError returns the SM-DP+ reply behind a failed
+// HandleNotification, or nil when no reply was received. Codes are read from
+// an error body that carries a JSON functionExecutionStatus.
+func NotificationReplyFromError(err error) *NotificationReply {
+	var execution *NotificationStatusError
+	if errors.As(err, &execution) {
+		reply := execution.Reply
+		return &reply
+	}
+	var status *StatusError
+	if !errors.As(err, &status) {
+		return nil
+	}
+	reply := &NotificationReply{HTTPStatus: status.StatusCode}
+	var body es9JSONResponse
+	if json.Unmarshal([]byte(status.Body), &body) == nil {
+		execution := body.Header.FunctionExecutionStatus
+		reply.ExecutionStatus = execution.Status
+		reply.SubjectCode = execution.StatusCodeData.SubjectCode
+		reply.ReasonCode = execution.StatusCodeData.ReasonCode
+	}
+	return reply
+}
+
 // Transport posts an already-formed ES9+ request to an SM-DP+ endpoint.
 type Transport interface {
 	Post(ctx context.Context, smdpAddress string, endpoint Endpoint, request []byte) (Response, error)
@@ -396,8 +431,7 @@ func (t HTTPTransport) postJSONNotification(ctx context.Context, smdpAddress str
 	case "", es9JSONExecutedSuccess, es9JSONExecutedWithWarning:
 		return Response{NoContent: true, NonCompliantReply: reply}, nil
 	}
-	return Response{}, fmt.Errorf("relay: SM-DP+ handleNotification status %s (subject %s, reason %s)",
-		execution.Status, execution.StatusCodeData.SubjectCode, execution.StatusCodeData.ReasonCode)
+	return Response{}, &NotificationStatusError{Reply: *reply}
 }
 
 // do posts body and returns the HTTP status and response body. A status above

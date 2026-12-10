@@ -389,6 +389,7 @@ func (f *notificationForward) deliver(key string, notification storage.Notificat
 				if ctx.Err() != nil {
 					return
 				}
+				f.logNonCompliantReply(notification, binding, relay.NotificationReplyFromError(err), false)
 				permanent := permanentForwardError(err) || attempts+1 >= maxNotificationForwardAttempts
 				f.recordFailure(ctx, notification, err, permanent)
 				if permanent || !f.sleep(ctx, f.delay(attempts+1)) {
@@ -396,7 +397,7 @@ func (f *notificationForward) deliver(key string, notification storage.Notificat
 				}
 				continue
 			}
-			f.logNonCompliantReply(notification, binding, response.NonCompliantReply)
+			f.logNonCompliantReply(notification, binding, response.NonCompliantReply, true)
 			sent = true
 		}
 		err = f.store.FinishNotificationForward(context.WithoutCancel(ctx), f.tenantID, storage.NotificationForwardUpdate{
@@ -528,22 +529,35 @@ func (f *notificationForward) logStopped(notification storage.Notification, caus
 	)
 }
 
-// logNonCompliantReply records an accepted HandleNotification whose reply was
-// not the empty HTTP 204 that SGP.22 §6.3 requires, as per-SM-DP+ evidence.
-func (f *notificationForward) logNonCompliantReply(notification storage.Notification, binding relay.NotificationBinding, reply *relay.NotificationReply) {
-	if f == nil || f.logger == nil || reply == nil {
+func (f *notificationForward) logNonCompliantReply(notification storage.Notification, binding relay.NotificationBinding, reply *relay.NotificationReply, delivered bool) {
+	if f == nil {
 		return
 	}
-	f.logger.Warn("SM-DP+ notification reply is not an empty 204",
+	logNotificationReply(f.logger, reply, delivered,
 		"eid", notification.EID,
 		"seq_number", notification.SequenceNumber,
 		"address", pendingNotificationAddress(notification.Payload),
 		"binding", string(binding),
+	)
+}
+
+// logNotificationReply records an SM-DP+ HandleNotification reply that was not
+// the empty HTTP 204 SGP.22 §6.3 requires, as per-SM-DP+ evidence. delivered
+// reports whether the notification was accepted despite that reply.
+func logNotificationReply(logger *slog.Logger, reply *relay.NotificationReply, delivered bool, attrs ...any) {
+	if reply == nil {
+		return
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Warn("SM-DP+ notification reply is not an empty 204", append(attrs,
+		"delivered", delivered,
 		"http_status", reply.HTTPStatus,
 		"execution_status", reply.ExecutionStatus,
 		"subject_code", reply.SubjectCode,
 		"reason_code", reply.ReasonCode,
-	)
+	)...)
 }
 
 func (f *notificationForward) logSkipped(notification storage.Notification, high int64) {

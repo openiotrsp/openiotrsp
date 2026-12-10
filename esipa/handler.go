@@ -323,6 +323,11 @@ func handleRelay(ctx context.Context, store storage.Store, tenantID storage.Tena
 		payload, err = expandCompactNotification(relayService, payload)
 		if err == nil {
 			relayed, err = relayService.HandleNotification(ctx, payload)
+			if err != nil {
+				logNotificationReply(logger, relay.NotificationReplyFromError(err), false, "path", "indirect_installation")
+			} else {
+				logNotificationReply(logger, relayed.NonCompliantReply, true, "path", "indirect_installation")
+			}
 		}
 	default:
 		err = fmt.Errorf("%w: %s", errUnsupportedMessage, request.Message.Raw.Tag.String())
