@@ -87,6 +87,17 @@ func (e *NotificationStatusError) Error() string {
 		e.Reply.ExecutionStatus, e.Reply.SubjectCode, e.Reply.ReasonCode)
 }
 
+// NotificationReplyError is a 2xx HandleNotification reply whose body could
+// not be parsed.
+type NotificationReplyError struct {
+	HTTPStatus int
+	Err        error
+}
+
+func (e *NotificationReplyError) Error() string { return e.Err.Error() }
+
+func (e *NotificationReplyError) Unwrap() error { return e.Err }
+
 // NotificationReplyFromError returns the SM-DP+ reply behind a failed
 // HandleNotification, or nil when no reply was received. Codes are read from
 // an error body that carries a JSON functionExecutionStatus.
@@ -95,6 +106,10 @@ func NotificationReplyFromError(err error) *NotificationReply {
 	if errors.As(err, &execution) {
 		reply := execution.Reply
 		return &reply
+	}
+	var unparsed *NotificationReplyError
+	if errors.As(err, &unparsed) {
+		return &NotificationReply{HTTPStatus: unparsed.HTTPStatus}
 	}
 	var status *StatusError
 	if !errors.As(err, &status) {
@@ -377,6 +392,9 @@ func (t HTTPTransport) Post(ctx context.Context, smdpAddress string, endpoint En
 	}
 	responsePayload, err := unwrapRemoteProfileProvisioning(body)
 	if err != nil {
+		if endpoint == EndpointHandleNotification {
+			return Response{}, &NotificationReplyError{HTTPStatus: status, Err: err}
+		}
 		return Response{}, err
 	}
 	response := Response{Payload: responsePayload}
@@ -421,7 +439,7 @@ func (t HTTPTransport) postJSONNotification(ctx context.Context, smdpAddress str
 	}
 	var response es9JSONResponse
 	if err := json.Unmarshal(body, &response); err != nil {
-		return Response{}, fmt.Errorf("relay: invalid SM-DP+ handleNotification JSON response: %w", err)
+		return Response{}, &NotificationReplyError{HTTPStatus: status, Err: fmt.Errorf("relay: invalid SM-DP+ handleNotification JSON response: %w", err)}
 	}
 	execution := response.Header.FunctionExecutionStatus
 	reply.ExecutionStatus = execution.Status

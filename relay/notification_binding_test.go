@@ -184,6 +184,8 @@ func TestNotificationReplyFromError(t *testing.T) {
 			want: &NotificationReply{HTTPStatus: 400, ExecutionStatus: "Failed", SubjectCode: "8.1", ReasonCode: "6.1"}},
 		{name: "status with text body", err: &StatusError{StatusCode: 503, Body: "down"},
 			want: &NotificationReply{HTTPStatus: 503}},
+		{name: "unparsed 2xx body", err: &NotificationReplyError{HTTPStatus: 200, Err: errors.New("bad body")},
+			want: &NotificationReply{HTTPStatus: 200}},
 	} {
 		got := NotificationReplyFromError(tc.err)
 		switch {
@@ -212,6 +214,28 @@ func TestHTTPTransportJSONNotificationFailedIsStatusError(t *testing.T) {
 	want := NotificationReply{HTTPStatus: http.StatusOK, ExecutionStatus: "Failed", SubjectCode: "8.1", ReasonCode: "6.1"}
 	if execution.Reply != want {
 		t.Fatalf("reply = %#v, want %#v", execution.Reply, want)
+	}
+}
+
+func TestHTTPTransportNotificationUnparsedReplyKeepsStatus(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, "not a reply")
+	}))
+	t.Cleanup(server.Close)
+
+	transport := HTTPTransport{HTTPClient: server.Client()}
+	for name, ctx := range map[string]context.Context{
+		"json": WithNotificationBinding(context.Background(), NotificationBindingJSON),
+		"asn1": context.Background(),
+	} {
+		_, err := transport.Post(ctx, server.URL, EndpointHandleNotification, mustHex(t, jsonBindingNotificationHex))
+		reply := NotificationReplyFromError(err)
+		if err == nil || reply == nil || reply.HTTPStatus != http.StatusAccepted {
+			t.Fatalf("%s: error = %v, reply = %#v, want HTTP 202", name, err, reply)
+		}
 	}
 }
 

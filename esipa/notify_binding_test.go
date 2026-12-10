@@ -203,6 +203,29 @@ func TestIndirectInstallationLogsNonCompliantReply(t *testing.T) {
 	}
 }
 
+func TestIndirectInstallationLogsErrorReply(t *testing.T) {
+	t.Parallel()
+
+	fx := startIndirectDownload(t, 0x2B, bytes.Repeat([]byte{0x2B}, 16))
+	fx.transport.fail = map[relay.Endpoint]error{
+		relay.EndpointHandleNotification: &relay.NotificationStatusError{Reply: relay.NotificationReply{
+			HTTPStatus: 200, ExecutionStatus: "Failed", SubjectCode: "8.1", ReasonCode: "6.1",
+		}},
+	}
+	var logs lockedBuffer
+	fx.handler.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+
+	if _, err := handleRequest(t, fx, compactInstall(t, fx.smdpTx, compactSuccess(compactAidOf(fx.aid)))); err == nil {
+		t.Fatal("HandleNotification error = nil, want the SM-DP+ rejection")
+	}
+	for _, want := range []string{`msg="SM-DP+ notification reply is not an empty 204"`, "path=indirect_installation", "delivered=false", "execution_status=Failed", "subject_code=8.1", "reason_code=6.1"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("log = %s, want %s", logs.String(), want)
+		}
+	}
+	assertStillPending(t, fx)
+}
+
 // Not parallel: it replaces the process default logger.
 func TestForwardNotificationBindingHookPanicWithoutLoggerUsesDefault(t *testing.T) {
 	var logs lockedBuffer
