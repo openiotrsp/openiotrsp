@@ -130,8 +130,10 @@ type Handler struct {
 	// NotificationBinding, when set, is called before each ES9+'
 	// HandleNotification delivery of a stored notification and selects the
 	// SGP.22 binding for that attempt. Nil, or a value other than
-	// relay.NotificationBindingJSON, uses the ASN.1 binding. Installation
-	// results relayed during an indirect download always use ASN.1.
+	// relay.NotificationBindingJSON, uses the ASN.1 binding. A panic is
+	// recovered and that attempt uses ASN.1. Installation results relayed
+	// during an indirect download always use ASN.1. Set this before Start or
+	// the first notification.
 	NotificationBinding func(ctx context.Context, notification NotificationForwardInfo) relay.NotificationBinding
 	// notificationRetryBase is the first delay after a failed ES9+' delivery.
 	// Zero uses the default of one second. Later attempts double until a cap.

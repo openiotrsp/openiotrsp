@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -178,9 +180,9 @@ func TestHTTPTransportJSONNotificationNetworkError(t *testing.T) {
 	if err == nil {
 		t.Fatal("Post() error = nil")
 	}
-	var status *StatusError
-	if errors.As(err, &status) {
-		t.Fatalf("error = %v, want a transport error, not StatusError", err)
+	var dial *net.OpError
+	if !errors.As(err, &dial) || dial.Op != "dial" {
+		t.Fatalf("error = %v, want a dial *net.OpError", err)
 	}
 }
 
@@ -250,14 +252,31 @@ func TestHTTPTransportASN1NotificationReportsNon204Reply(t *testing.T) {
 func TestHTTPTransportJSONNotificationRejectsNonHandleNotificationPayload(t *testing.T) {
 	t.Parallel()
 
+	var mu sync.Mutex
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+
 	ctx := WithNotificationBinding(context.Background(), NotificationBindingJSON)
-	for name, payload := range map[string]string{
-		"wrong tag":     "bf3b058003010203",
-		"two children":  "bf3d0780010181020202",
-		"empty wrapper": "bf3d00",
+	transport := HTTPTransport{HTTPClient: server.Client()}
+	for name, tc := range map[string]struct{ payload, wantText string }{
+		"wrong tag":     {payload: "bf3b058003010203", wantText: "handleNotification tag bf3b, want bf3d"},
+		"two children":  {payload: "bf3d0780010181020202", wantText: "must contain one PendingNotification"},
+		"empty wrapper": {payload: "bf3d00", wantText: "must contain one PendingNotification"},
 	} {
-		if _, err := (HTTPTransport{}).Post(ctx, "example.invalid", EndpointHandleNotification, mustHex(t, payload)); err == nil {
-			t.Fatalf("%s: Post() error = nil", name)
+		_, err := transport.Post(ctx, server.URL, EndpointHandleNotification, mustHex(t, tc.payload))
+		if err == nil || !strings.Contains(err.Error(), tc.wantText) {
+			t.Fatalf("%s: Post() error = %v, want %q", name, err, tc.wantText)
 		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("SM-DP+ requests = %d, want 0 for rejected payloads", calls)
 	}
 }

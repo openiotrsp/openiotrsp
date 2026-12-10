@@ -3,13 +3,19 @@ package esipa
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/openiotrsp/openiotrsp/relay"
+	"github.com/openiotrsp/openiotrsp/storage"
 	"github.com/openiotrsp/openiotrsp/storage/memory"
 )
 
@@ -83,14 +89,122 @@ func TestForwardNotificationBindingHookSelectsBindingPerNotification(t *testing.
 
 func TestForwardNotificationWithoutBindingHookUsesASN1(t *testing.T) {
 	t.Parallel()
-	assertForwardBindingASN1(t, 0xD2, 53, nil)
+	assertForwardBindingASN1(t, 0xD2, 53, nil, nil)
 }
 
 func TestForwardNotificationBindingHookPanicUsesASN1(t *testing.T) {
 	t.Parallel()
+	var logs lockedBuffer
 	assertForwardBindingASN1(t, 0xD3, 54, func(context.Context, NotificationForwardInfo) relay.NotificationBinding {
 		panic("hook failed")
-	})
+	}, slog.New(slog.NewTextHandler(&logs, nil)))
+
+	got := logs.String()
+	for _, want := range []string{"level=ERROR", `msg="notification binding hook panicked"`, "seq_number=54", `panic="hook failed"`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("log = %s, want %s", got, want)
+		}
+	}
+}
+
+func TestForwardNotificationRetries5xx(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := memory.New()
+	eid := testEID(0xD6)
+	eidKey := hex.EncodeToString(eid)
+	registerForwardDevice(t, ctx, store, eidKey)
+	pending := signedDeleteNotification(t, eid, 57, deleteNotificationAddress)
+
+	var mu sync.Mutex
+	attempts := 0
+	transport := notificationTransport()
+	transport.hook = func(_ context.Context, endpoint relay.Endpoint) error {
+		if endpoint != relay.EndpointHandleNotification {
+			return nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		attempts++
+		if attempts == 1 {
+			return &relay.StatusError{StatusCode: 503, Status: "503 Service Unavailable"}
+		}
+		return nil
+	}
+	handler := newForwardHandler(store, transport, nil)
+	handler.notificationRetryBase = time.Millisecond
+
+	handleTLV(t, ctx, handler, marshalTLV(t, esipaNotification(pending)))
+	waitNotificationCalls(t, transport, 2)
+	waitForwarded(t, ctx, store, eidKey, 57)
+}
+
+func TestPermanentForwardErrorStatusClasses(t *testing.T) {
+	t.Parallel()
+
+	for status, want := range map[int]bool{400: true, 404: true, 499: true, 500: false, 503: false} {
+		if got := permanentForwardError(&relay.StatusError{StatusCode: status}); got != want {
+			t.Fatalf("permanentForwardError(HTTP %d) = %v, want %v", status, got, want)
+		}
+	}
+}
+
+func TestForwardCompactOtherSignedOverJSONBindingPostsSequence(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var posted []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != string(relay.EndpointHandleNotification) {
+			t.Errorf("path = %q, want %s", r.URL.Path, relay.EndpointHandleNotification)
+		}
+		var body struct {
+			PendingNotification string `json:"pendingNotification"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(body.PendingNotification)
+		if err != nil {
+			t.Errorf("decode pendingNotification: %v", err)
+		}
+		mu.Lock()
+		posted = decoded
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+
+	ctx := context.Background()
+	store := memory.New()
+	eid := testEID(0xD5)
+	eidKey := hex.EncodeToString(eid)
+	registerForwardDevice(t, ctx, store, eidKey)
+	euiccDER, eumDER := storeForwardCertificates(t, ctx, store, eidKey)
+	pending := compactOtherSignedNotification(t, eid, 56, "delete", server.URL, bytes.Repeat([]byte{0x98}, iccidOctets))
+	compact := marshalTLV(t, pending)
+
+	handler := NewHandler(store, storage.DefaultTenantID)
+	handler.Logger = discardLogger()
+	handler.Relay = relay.New(relay.HTTPTransport{HTTPClient: server.Client()})
+	handler.NotificationBinding = func(context.Context, NotificationForwardInfo) relay.NotificationBinding {
+		return relay.NotificationBindingJSON
+	}
+
+	handleTLV(t, ctx, handler, marshalTLV(t, esipaNotification(pending)))
+	waitForwarded(t, ctx, store, eidKey, 56)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(posted) == 0 || posted[0] != 0x30 {
+		t.Fatalf("pendingNotification = %x, want a universal SEQUENCE (30)", posted)
+	}
+	wrapped, err := encodeTLV(tagHandleNotify, posted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertExpandedOtherSigned(t, wrapped, compact, euiccDER, eumDER)
 }
 
 func TestForwardNotificationLogsNonCompliantReply(t *testing.T) {
@@ -146,7 +260,7 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-func assertForwardBindingASN1(t *testing.T, eidByte byte, sequence int64, hook func(context.Context, NotificationForwardInfo) relay.NotificationBinding) {
+func assertForwardBindingASN1(t *testing.T, eidByte byte, sequence int64, hook func(context.Context, NotificationForwardInfo) relay.NotificationBinding, logger *slog.Logger) {
 	t.Helper()
 	ctx := context.Background()
 	store := memory.New()
@@ -168,6 +282,9 @@ func assertForwardBindingASN1(t *testing.T, eidByte byte, sequence int64, hook f
 	}
 	handler := newForwardHandler(store, transport, nil)
 	handler.NotificationBinding = hook
+	if logger != nil {
+		handler.Logger = logger
+	}
 
 	handleTLV(t, ctx, handler, marshalTLV(t, esipaNotification(pending)))
 	waitNotificationCalls(t, transport, 1)

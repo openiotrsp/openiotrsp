@@ -141,7 +141,15 @@ func (f *notificationForward) selectBinding(ctx context.Context, notification st
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			f.warn("notification binding hook panicked", notification.EID, notification.SequenceNumber, fmt.Errorf("%v", recovered))
+			logger := f.logger
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.Error("notification binding hook panicked",
+				"eid", notification.EID,
+				"seq_number", notification.SequenceNumber,
+				"panic", fmt.Sprint(recovered),
+			)
 			binding = relay.NotificationBindingASN1
 		}
 	}()
