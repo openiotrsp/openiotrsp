@@ -81,13 +81,24 @@ func TestForwardNotificationBindingHookSelectsBindingPerNotification(t *testing.
 
 func TestForwardNotificationWithoutBindingHookUsesASN1(t *testing.T) {
 	t.Parallel()
+	assertForwardBindingASN1(t, 0xD2, 53, nil)
+}
 
+func TestForwardNotificationBindingHookPanicUsesASN1(t *testing.T) {
+	t.Parallel()
+	assertForwardBindingASN1(t, 0xD3, 54, func(context.Context, NotificationForwardInfo) relay.NotificationBinding {
+		panic("hook failed")
+	})
+}
+
+func assertForwardBindingASN1(t *testing.T, eidByte byte, sequence int64, hook func(context.Context, NotificationForwardInfo) relay.NotificationBinding) {
+	t.Helper()
 	ctx := context.Background()
 	store := memory.New()
-	eid := testEID(0xD2)
+	eid := testEID(eidByte)
 	eidKey := hex.EncodeToString(eid)
 	registerForwardDevice(t, ctx, store, eidKey)
-	pending := signedDeleteNotification(t, eid, 53, deleteNotificationAddress)
+	pending := signedDeleteNotification(t, eid, sequence, deleteNotificationAddress)
 
 	var mu sync.Mutex
 	var used []relay.NotificationBinding
@@ -101,10 +112,11 @@ func TestForwardNotificationWithoutBindingHookUsesASN1(t *testing.T) {
 		return nil
 	}
 	handler := newForwardHandler(store, transport, nil)
+	handler.NotificationBinding = hook
 
 	handleTLV(t, ctx, handler, marshalTLV(t, esipaNotification(pending)))
 	waitNotificationCalls(t, transport, 1)
-	waitForwarded(t, ctx, store, eidKey, 53)
+	waitForwarded(t, ctx, store, eidKey, sequence)
 
 	mu.Lock()
 	defer mu.Unlock()

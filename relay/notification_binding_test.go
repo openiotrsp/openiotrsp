@@ -134,6 +134,8 @@ func TestHTTPTransportJSONNotificationErrors(t *testing.T) {
 		wantText   string
 	}{
 		{name: "client error is a StatusError", status: http.StatusBadRequest, body: "bad", wantStatus: http.StatusBadRequest},
+		{name: "server error is a StatusError", status: http.StatusServiceUnavailable, body: "down", wantStatus: http.StatusServiceUnavailable},
+		{name: "executed with warning is retried", status: http.StatusOK, body: `{"header":{"functionExecutionStatus":{"status":"Executed-WithWarning","statusCodeData":{"subjectCode":"8.1","reasonCode":"3.1"}}}}`, wantText: "status Executed-WithWarning (subject 8.1, reason 3.1)"},
 		{name: "failed execution status", status: http.StatusOK, body: `{"header":{"functionExecutionStatus":{"status":"Failed","statusCodeData":{"subjectCode":"8.1","reasonCode":"6.1"}}}}`, wantText: "status Failed (subject 8.1, reason 6.1)"},
 		{name: "invalid JSON body", status: http.StatusOK, body: "not json", wantText: "invalid SM-DP+ handleNotification JSON response"},
 	} {
@@ -160,6 +162,25 @@ func TestHTTPTransportJSONNotificationErrors(t *testing.T) {
 				t.Fatalf("error = %v, want %q", err, tc.wantText)
 			}
 		})
+	}
+}
+
+func TestHTTPTransportJSONNotificationNetworkError(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	client := server.Client()
+	address := server.URL
+	server.Close()
+
+	ctx := WithNotificationBinding(context.Background(), NotificationBindingJSON)
+	_, err := (HTTPTransport{HTTPClient: client}).Post(ctx, address, EndpointHandleNotification, mustHex(t, jsonBindingNotificationHex))
+	if err == nil {
+		t.Fatal("Post() error = nil")
+	}
+	var status *StatusError
+	if errors.As(err, &status) {
+		t.Fatalf("error = %v, want a transport error, not StatusError", err)
 	}
 }
 

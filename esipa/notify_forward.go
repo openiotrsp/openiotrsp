@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"strconv"
@@ -133,11 +134,18 @@ type NotificationForwardInfo struct {
 }
 
 // selectBinding returns the binding for one delivery attempt of notification.
-func (f *notificationForward) selectBinding(ctx context.Context, notification storage.Notification) relay.NotificationBinding {
+// A panic in the hook is recovered and the attempt uses ASN.1.
+func (f *notificationForward) selectBinding(ctx context.Context, notification storage.Notification) (binding relay.NotificationBinding) {
 	if f.binding == nil {
 		return relay.NotificationBindingASN1
 	}
-	binding := f.binding(ctx, NotificationForwardInfo{
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			f.warn("notification binding hook panicked", notification.EID, notification.SequenceNumber, fmt.Errorf("%v", recovered))
+			binding = relay.NotificationBindingASN1
+		}
+	}()
+	binding = f.binding(ctx, NotificationForwardInfo{
 		EID:            notification.EID,
 		SequenceNumber: notification.SequenceNumber,
 		Kind:           notification.Kind,
