@@ -376,7 +376,8 @@ func (f *notificationForward) deliver(key string, notification storage.Notificat
 				return
 			}
 			binding = f.selectBinding(ctx, notification)
-			if _, err := f.relay.HandleNotification(relay.WithNotificationBinding(ctx, binding), body); err != nil {
+			response, err := f.relay.HandleNotification(relay.WithNotificationBinding(ctx, binding), body)
+			if err != nil {
 				if ctx.Err() != nil {
 					return
 				}
@@ -387,6 +388,7 @@ func (f *notificationForward) deliver(key string, notification storage.Notificat
 				}
 				continue
 			}
+			f.logNonCompliantReply(notification, binding, response.NonCompliantReply)
 			sent = true
 		}
 		err = f.store.FinishNotificationForward(context.WithoutCancel(ctx), f.tenantID, storage.NotificationForwardUpdate{
@@ -515,6 +517,24 @@ func (f *notificationForward) logStopped(notification storage.Notification, caus
 		"address", pendingNotificationAddress(notification.Payload),
 		"attempts", attempts,
 		"error", cause,
+	)
+}
+
+// logNonCompliantReply records an accepted HandleNotification whose reply was
+// not the empty HTTP 204 that SGP.22 §6.3 requires, as per-SM-DP+ evidence.
+func (f *notificationForward) logNonCompliantReply(notification storage.Notification, binding relay.NotificationBinding, reply *relay.NotificationReply) {
+	if f == nil || f.logger == nil || reply == nil {
+		return
+	}
+	f.logger.Warn("SM-DP+ notification reply is not an empty 204",
+		"eid", notification.EID,
+		"seq_number", notification.SequenceNumber,
+		"address", pendingNotificationAddress(notification.Payload),
+		"binding", string(binding),
+		"http_status", reply.HTTPStatus,
+		"execution_status", reply.ExecutionStatus,
+		"subject_code", reply.SubjectCode,
+		"reason_code", reply.ReasonCode,
 	)
 }
 

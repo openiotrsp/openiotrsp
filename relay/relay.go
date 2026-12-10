@@ -40,6 +40,7 @@ const (
 	es9ASN1MediaType            = "application/x-gsma-rsp-asn1"
 	es9JSONMediaType            = "application/json"
 	es9JSONExecutedSuccess      = "Executed-Success"
+	es9JSONExecutedWithWarning  = "Executed-WithWarning"
 )
 
 var (
@@ -61,6 +62,18 @@ var (
 type Response struct {
 	Payload   []byte
 	NoContent bool
+	// NonCompliantReply is set when the SM-DP+ accepted a HandleNotification
+	// with a reply other than the empty HTTP 204 that SGP.22 §6.3 requires.
+	NonCompliantReply *NotificationReply
+}
+
+// NotificationReply describes an SM-DP+ reply to HandleNotification. The
+// execution status and codes come from a JSON binding response header.
+type NotificationReply struct {
+	HTTPStatus      int
+	ExecutionStatus string
+	SubjectCode     string
+	ReasonCode      string
 }
 
 // Transport posts an already-formed ES9+ request to an SM-DP+ endpoint.
@@ -331,13 +344,19 @@ func (t HTTPTransport) Post(ctx context.Context, smdpAddress string, endpoint En
 	if err != nil {
 		return Response{}, err
 	}
-	return Response{Payload: responsePayload}, nil
+	response := Response{Payload: responsePayload}
+	if endpoint == EndpointHandleNotification {
+		response.NonCompliantReply = &NotificationReply{HTTPStatus: status}
+	}
+	return response, nil
 }
 
 // postJSONNotification sends ES9+.HandleNotification over the SGP.22 JSON
 // binding with the base64 PendingNotification from inside BF3D. The function
-// has no response, so 204 is success. A 2xx JSON body is accepted only when
-// its functionExecutionStatus is absent or Executed-Success.
+// has no output data (SGP.22 §5.6.4), so an empty 204 is success. Any other
+// 2xx is also delivered, and reported as NonCompliantReply, when its body is
+// empty or its functionExecutionStatus is absent, Executed-Success or
+// Executed-WithWarning; resending would only duplicate the notification.
 func (t HTTPTransport) postJSONNotification(ctx context.Context, smdpAddress string, payload []byte) (Response, error) {
 	pending, err := pendingNotificationFromHandleNotification(payload)
 	if err != nil {
@@ -358,19 +377,27 @@ func (t HTTPTransport) postJSONNotification(ctx context.Context, smdpAddress str
 	if err != nil {
 		return Response{}, err
 	}
-	if status == http.StatusNoContent || len(bytes.TrimSpace(body)) == 0 {
+	if status == http.StatusNoContent {
 		return Response{NoContent: true}, nil
+	}
+	reply := &NotificationReply{HTTPStatus: status}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return Response{NoContent: true, NonCompliantReply: reply}, nil
 	}
 	var response es9JSONResponse
 	if err := json.Unmarshal(body, &response); err != nil {
 		return Response{}, fmt.Errorf("relay: invalid SM-DP+ handleNotification JSON response: %w", err)
 	}
 	execution := response.Header.FunctionExecutionStatus
-	if execution.Status != "" && execution.Status != es9JSONExecutedSuccess {
-		return Response{}, fmt.Errorf("relay: SM-DP+ handleNotification status %s (subject %s, reason %s)",
-			execution.Status, execution.StatusCodeData.SubjectCode, execution.StatusCodeData.ReasonCode)
+	reply.ExecutionStatus = execution.Status
+	reply.SubjectCode = execution.StatusCodeData.SubjectCode
+	reply.ReasonCode = execution.StatusCodeData.ReasonCode
+	switch execution.Status {
+	case "", es9JSONExecutedSuccess, es9JSONExecutedWithWarning:
+		return Response{NoContent: true, NonCompliantReply: reply}, nil
 	}
-	return Response{NoContent: true}, nil
+	return Response{}, fmt.Errorf("relay: SM-DP+ handleNotification status %s (subject %s, reason %s)",
+		execution.Status, execution.StatusCodeData.SubjectCode, execution.StatusCodeData.ReasonCode)
 }
 
 // do posts body and returns the HTTP status and response body. A status above

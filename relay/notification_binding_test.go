@@ -135,7 +135,7 @@ func TestHTTPTransportJSONNotificationErrors(t *testing.T) {
 	}{
 		{name: "client error is a StatusError", status: http.StatusBadRequest, body: "bad", wantStatus: http.StatusBadRequest},
 		{name: "server error is a StatusError", status: http.StatusServiceUnavailable, body: "down", wantStatus: http.StatusServiceUnavailable},
-		{name: "executed with warning is retried", status: http.StatusOK, body: `{"header":{"functionExecutionStatus":{"status":"Executed-WithWarning","statusCodeData":{"subjectCode":"8.1","reasonCode":"3.1"}}}}`, wantText: "status Executed-WithWarning (subject 8.1, reason 3.1)"},
+		{name: "expired execution status", status: http.StatusOK, body: `{"header":{"functionExecutionStatus":{"status":"Expired","statusCodeData":{"subjectCode":"8.1","reasonCode":"6.1"}}}}`, wantText: "status Expired (subject 8.1, reason 6.1)"},
 		{name: "failed execution status", status: http.StatusOK, body: `{"header":{"functionExecutionStatus":{"status":"Failed","statusCodeData":{"subjectCode":"8.1","reasonCode":"6.1"}}}}`, wantText: "status Failed (subject 8.1, reason 6.1)"},
 		{name: "invalid JSON body", status: http.StatusOK, body: "not json", wantText: "invalid SM-DP+ handleNotification JSON response"},
 	} {
@@ -184,18 +184,66 @@ func TestHTTPTransportJSONNotificationNetworkError(t *testing.T) {
 	}
 }
 
-func TestHTTPTransportJSONNotificationAcceptsExecutedSuccess(t *testing.T) {
+func TestHTTPTransportJSONNotificationDeliveredReplies(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   *NotificationReply
+	}{
+		{name: "empty 204 is compliant", status: http.StatusNoContent},
+		{name: "empty 200", status: http.StatusOK, want: &NotificationReply{HTTPStatus: http.StatusOK}},
+		{name: "executed success", status: http.StatusOK, body: `{"header":{"functionExecutionStatus":{"status":"Executed-Success"}}}`,
+			want: &NotificationReply{HTTPStatus: http.StatusOK, ExecutionStatus: "Executed-Success"}},
+		{name: "executed with warning is not resent", status: http.StatusOK, body: `{"header":{"functionExecutionStatus":{"status":"Executed-WithWarning","statusCodeData":{"subjectCode":"8.1","reasonCode":"3.1"}}}}`,
+			want: &NotificationReply{HTTPStatus: http.StatusOK, ExecutionStatus: "Executed-WithWarning", SubjectCode: "8.1", ReasonCode: "3.1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			t.Cleanup(server.Close)
+
+			ctx := WithNotificationBinding(context.Background(), NotificationBindingJSON)
+			response, err := (HTTPTransport{HTTPClient: server.Client()}).Post(ctx, server.URL, EndpointHandleNotification, mustHex(t, jsonBindingNotificationHex))
+			if err != nil || !response.NoContent {
+				t.Fatalf("Post() = %#v, %v, want NoContent", response, err)
+			}
+			if tc.want == nil {
+				if response.NonCompliantReply != nil {
+					t.Fatalf("NonCompliantReply = %#v, want nil", response.NonCompliantReply)
+				}
+				return
+			}
+			if response.NonCompliantReply == nil || *response.NonCompliantReply != *tc.want {
+				t.Fatalf("NonCompliantReply = %#v, want %#v", response.NonCompliantReply, tc.want)
+			}
+		})
+	}
+}
+
+func TestHTTPTransportASN1NotificationReportsNon204Reply(t *testing.T) {
 	t.Parallel()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"header":{"functionExecutionStatus":{"status":"Executed-Success"}}}`)
+		body, err := wrapRemoteProfileProvisioning(mustHex(t, "bf3d00"))
+		if err != nil {
+			t.Errorf("wrap response: %v", err)
+		}
+		_, _ = w.Write(body)
 	}))
 	t.Cleanup(server.Close)
 
-	ctx := WithNotificationBinding(context.Background(), NotificationBindingJSON)
-	response, err := (HTTPTransport{HTTPClient: server.Client()}).Post(ctx, server.URL, EndpointHandleNotification, mustHex(t, jsonBindingNotificationHex))
-	if err != nil || !response.NoContent {
-		t.Fatalf("Post() = %#v, %v, want NoContent", response, err)
+	response, err := (HTTPTransport{HTTPClient: server.Client()}).Post(context.Background(), server.URL, EndpointHandleNotification, mustHex(t, jsonBindingNotificationHex))
+	if err != nil {
+		t.Fatalf("Post() error = %v", err)
+	}
+	if response.NonCompliantReply == nil || response.NonCompliantReply.HTTPStatus != http.StatusOK {
+		t.Fatalf("NonCompliantReply = %#v, want HTTP 200", response.NonCompliantReply)
 	}
 }
 
