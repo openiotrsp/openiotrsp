@@ -93,6 +93,12 @@ func run(logger *slog.Logger) error {
 	handler.Logger = logger
 	handler.Relay = relaypkg.New(relaypkg.HTTPTransport{})
 	handler.LocalNotificationAddresses = []string{cfg.eimID}
+	if packageService != nil {
+		packageService.Store = store
+		packageService.Logger = logger
+		handler.PackageService = packageService
+		handler.EimFQDN = cfg.eimID
+	}
 	handler.Start(ctx)
 	mux.HandleFunc(esipa.GSMAPathASN1, handler.ServeHTTP)
 	mux.HandleFunc(esipa.DefaultPath, handler.ServeHTTP)

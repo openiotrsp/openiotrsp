@@ -58,6 +58,11 @@ than the last one it accepted, so a later counter must not become visible
 while an earlier one is still being signed. A failed signature leaves the
 counter unchanged.
 
+The association token used in that signature lives on the `associated_eim`
+row. A candidate learned from an unsigned card error is stored beside the
+committed token and is used for signing and verification until a signed
+eUICC result confirms it.
+
 ### Northbound API
 
 The `api` package serves an HTTP API for operating the fleet: registering

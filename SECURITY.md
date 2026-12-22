@@ -50,6 +50,9 @@ enabled, and the same effects through the unsigned IPA `eimPackageError`
 arm (including moving a completed operation back to failed so the old
 signed result applies again). Regression coverage lives under
 `esipa/replay_security_test.go` and `esipa/ipa_error_security_test.go`.
+Unsigned errors that carry an `associationToken` may start a bounded
+candidate learn; the token is committed only after a signed eUICC result
+verifies with it. Unsigned errors without a token remain rejected.
 GHSA-chwp-gmww-6v85
 GHSA-6vvj-g7qc-6xh2
 

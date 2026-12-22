@@ -574,12 +574,12 @@ func (s *Store) RecordEUICCPackageResult(ctx context.Context, tenantID storage.T
 	}
 
 	tag, err := tx.Exec(ctx, `
-		INSERT INTO operation_results (tenant_id, eid, operation_id, sequence_number, status, payload)
-		VALUES ($1, $2, NULLIF($3, 0), $4, $5, $6)
+		INSERT INTO operation_results (tenant_id, eid, operation_id, sequence_number, status, payload, reason)
+		VALUES ($1, $2, NULLIF($3, 0), $4, $5, $6, $7)
 		ON CONFLICT (tenant_id, eid, sequence_number)
 		DO UPDATE SET operation_id = EXCLUDED.operation_id, status = EXCLUDED.status,
-			payload = EXCLUDED.payload, created_at = now()
-	`, tenant, result.EID, result.OperationID, result.SequenceNumber, string(status), result.Payload)
+			payload = EXCLUDED.payload, reason = EXCLUDED.reason, created_at = now()
+	`, tenant, result.EID, result.OperationID, result.SequenceNumber, string(status), result.Payload, result.Reason)
 	if err != nil {
 		if isForeignKeyViolation(err) {
 			return storage.ErrNotFound
@@ -613,7 +613,7 @@ func (s *Store) RecordEUICCPackageResult(ctx context.Context, tenantID storage.T
 func (s *Store) GetOperationResult(ctx context.Context, tenantID storage.TenantID, operationID int64) (storage.OperationResult, error) {
 	var result storage.OperationResult
 	err := s.pool.QueryRow(ctx, `
-		SELECT o.id, r.eid, r.sequence_number, r.status, r.payload, r.created_at
+		SELECT o.id, r.eid, r.sequence_number, r.status, r.payload, r.reason, r.created_at
 		FROM operations o
 		JOIN operation_results r
 			ON r.tenant_id = o.tenant_id
@@ -626,6 +626,7 @@ func (s *Store) GetOperationResult(ctx context.Context, tenantID storage.TenantI
 		&result.SequenceNumber,
 		&result.Status,
 		&result.Payload,
+		&result.Reason,
 		&result.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -663,13 +664,23 @@ func (s *Store) ReadEIMConfig(ctx context.Context, tenantID storage.TenantID, ei
 // SetAssociatedEIM stores one Associated eIM state for one eUICC.
 func (s *Store) SetAssociatedEIM(ctx context.Context, tenantID storage.TenantID, associated storage.AssociatedEIM) error {
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO associated_eim (tenant_id, eid, eim_id, eim_id_type, config_payload)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO associated_eim (
+			tenant_id, eid, eim_id, eim_id_type, config_payload,
+			candidate_association_token, candidate_operation_id,
+			candidate_attempt_day, candidate_attempts
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT (tenant_id, eid, eim_id)
 		DO UPDATE SET eim_id_type = EXCLUDED.eim_id_type,
 			config_payload = EXCLUDED.config_payload,
+			candidate_association_token = EXCLUDED.candidate_association_token,
+			candidate_operation_id = EXCLUDED.candidate_operation_id,
+			candidate_attempt_day = EXCLUDED.candidate_attempt_day,
+			candidate_attempts = EXCLUDED.candidate_attempts,
 			updated_at = now()
-	`, tenantString(tenantID), associated.EID, associated.EIMID, associated.EIMIDType, associated.ConfigPayload)
+	`, tenantString(tenantID), associated.EID, associated.EIMID, associated.EIMIDType, associated.ConfigPayload,
+		associated.CandidateAssociationToken, nullIfZero(associated.CandidateOperationID),
+		associated.CandidateAttemptDay, associated.CandidateAttempts)
 	if isForeignKeyViolation(err) {
 		return storage.ErrNotFound
 	}
@@ -695,7 +706,9 @@ func (s *Store) DeleteAssociatedEIM(ctx context.Context, tenantID storage.Tenant
 func (s *Store) GetAssociatedEIM(ctx context.Context, tenantID storage.TenantID, eid string, eimID string) (storage.AssociatedEIM, error) {
 	var associated storage.AssociatedEIM
 	err := s.pool.QueryRow(ctx, `
-		SELECT eid, eim_id, eim_id_type, config_payload
+		SELECT eid, eim_id, eim_id_type, config_payload,
+			candidate_association_token, COALESCE(candidate_operation_id, 0),
+			candidate_attempt_day, candidate_attempts
 		FROM associated_eim
 		WHERE tenant_id = $1 AND eid = $2 AND eim_id = $3
 	`, tenantString(tenantID), eid, eimID).Scan(
@@ -703,6 +716,10 @@ func (s *Store) GetAssociatedEIM(ctx context.Context, tenantID storage.TenantID,
 		&associated.EIMID,
 		&associated.EIMIDType,
 		&associated.ConfigPayload,
+		&associated.CandidateAssociationToken,
+		&associated.CandidateOperationID,
+		&associated.CandidateAttemptDay,
+		&associated.CandidateAttempts,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return storage.AssociatedEIM{}, storage.ErrNotFound
@@ -713,7 +730,9 @@ func (s *Store) GetAssociatedEIM(ctx context.Context, tenantID storage.TenantID,
 // ListAssociatedEIMs reads all Associated eIM states for one eUICC.
 func (s *Store) ListAssociatedEIMs(ctx context.Context, tenantID storage.TenantID, eid string) ([]storage.AssociatedEIM, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT eid, eim_id, eim_id_type, config_payload
+		SELECT eid, eim_id, eim_id_type, config_payload,
+			candidate_association_token, COALESCE(candidate_operation_id, 0),
+			candidate_attempt_day, candidate_attempts
 		FROM associated_eim
 		WHERE tenant_id = $1 AND eid = $2
 		ORDER BY eim_id
@@ -726,7 +745,16 @@ func (s *Store) ListAssociatedEIMs(ctx context.Context, tenantID storage.TenantI
 	items := make([]storage.AssociatedEIM, 0)
 	for rows.Next() {
 		var associated storage.AssociatedEIM
-		if err := rows.Scan(&associated.EID, &associated.EIMID, &associated.EIMIDType, &associated.ConfigPayload); err != nil {
+		if err := rows.Scan(
+			&associated.EID,
+			&associated.EIMID,
+			&associated.EIMIDType,
+			&associated.ConfigPayload,
+			&associated.CandidateAssociationToken,
+			&associated.CandidateOperationID,
+			&associated.CandidateAttemptDay,
+			&associated.CandidateAttempts,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, cloneAssociatedEIM(associated))
@@ -965,6 +993,10 @@ func cloneAssociatedEIM(associated storage.AssociatedEIM) storage.AssociatedEIM 
 		value := *associated.EIMIDType
 		associated.EIMIDType = &value
 	}
+	if associated.CandidateAssociationToken != nil {
+		value := *associated.CandidateAssociationToken
+		associated.CandidateAssociationToken = &value
+	}
 	return associated
 }
 
@@ -1006,6 +1038,13 @@ func cloneBytes(value []byte) []byte {
 	copied := make([]byte, len(value))
 	copy(copied, value)
 	return copied
+}
+
+func nullIfZero(value int64) any {
+	if value == 0 {
+		return nil
+	}
+	return value
 }
 
 var _ storage.Store = (*Store)(nil)

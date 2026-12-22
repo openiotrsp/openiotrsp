@@ -64,3 +64,33 @@ func TestSignedEUICCPackageResultVerifiesWithFixture(t *testing.T) {
 		t.Fatalf("verified result = %#v, want OK", verified)
 	}
 }
+
+func TestUnsignedAssociationTokenErrorWhenPackageTokenMismatches(t *testing.T) {
+	t.Parallel()
+
+	fixture := requireSGP26SoftwareFixture(t)
+	device := newDeviceState()
+	device.setAssociationToken("openiotrsp.eim", 16)
+	request := &protocolasn1.EuiccPackageRequest{
+		EuiccPackageSigned: protocolasn1.EuiccPackageSigned{
+			EimID:            "openiotrsp.eim",
+			CounterValue:     1,
+			EimTransactionID: []byte{0x01, 0x02},
+			EuiccPackage: protocolasn1.EuiccPackage{
+				Kind: protocolasn1.EuiccPackagePSMO,
+				PSMOs: []protocolasn1.Psmo{{
+					Operation: protocolasn1.PsmoEnable,
+					ICCID:     []byte{0x89, 0x10, 0x11, 0x22, 0x33, 0x44, 0x55},
+				}},
+			},
+		},
+		EimSignature: []byte{0x01, 0x02, 0x03},
+	}
+	result, rejected, err := unsignedAssociationTokenError(fixture, device, request)
+	if err != nil {
+		t.Fatalf("unsignedAssociationTokenError() error = %v", err)
+	}
+	if !rejected || result == nil || result.ErrorUnsigned == nil || result.ErrorUnsigned.AssociationToken == nil || *result.ErrorUnsigned.AssociationToken != 16 {
+		t.Fatalf("unsigned error = %#v rejected=%v, want associationToken 16", result, rejected)
+	}
+}

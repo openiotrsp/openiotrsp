@@ -3,11 +3,6 @@ package api
 import (
 	"bytes"
 	"context"
-	"crypto"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
@@ -24,6 +19,7 @@ import (
 	"github.com/openiotrsp/openiotrsp/euiccpkg"
 	"github.com/openiotrsp/openiotrsp/mockipa"
 	"github.com/openiotrsp/openiotrsp/profiledownload"
+	signingfile "github.com/openiotrsp/openiotrsp/signing/file"
 	"github.com/openiotrsp/openiotrsp/storage"
 	"github.com/openiotrsp/openiotrsp/storage/memory"
 )
@@ -404,6 +400,51 @@ func TestEIMConfigurationEndpointsCompleteThroughMockIPA(t *testing.T) {
 	}
 }
 
+func TestAssociationTokenLearnedThroughMockIPA(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := memory.New()
+	if err := store.RegisterDevice(ctx, storage.DefaultTenantID, storage.Device{EID: testEID}); err != nil {
+		t.Fatalf("RegisterDevice() error = %v", err)
+	}
+	if err := store.SetProfileState(ctx, storage.DefaultTenantID, storage.ProfileState{
+		EID:       testEID,
+		ICCID:     testICCID,
+		IsEnabled: false,
+	}); err != nil {
+		t.Fatalf("SetProfileState() error = %v", err)
+	}
+	server := newTestServer(t, store, DefaultTenantResolver{})
+	device := mockipa.NewDeviceState()
+	device.SeedProfile(testICCID, false, false)
+	device.AssociationTokens = map[string]int64{"test.eim": 16}
+
+	first := postJSON[enqueueResponse](t, server, "/v1/devices/"+testEID+"/profiles/"+testICCID+"/enable", nil, http.StatusAccepted)
+	runMockIPAOnce(t, server, device)
+	failed := getJSON[operationResultResponse](t, server, "/v1/operations/"+itoa(first.Operations[0].ID), http.StatusOK)
+	if failed.Operation.Status != string(storage.OperationFailed) || failed.Result == nil || failed.Result.Reason == "" {
+		t.Fatalf("first operation = %#v, want failed with candidate reason", failed)
+	}
+
+	pending, err := store.FetchPendingOperations(ctx, storage.DefaultTenantID, testEID, 10)
+	if err != nil {
+		t.Fatalf("FetchPendingOperations() error = %v", err)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("pending after candidate = %#v, want one re-signed package", pending)
+	}
+	runMockIPAOnce(t, server, device)
+	assertOperationDone(t, server, pending[0].ID)
+	assertAssociatedEIMState(t, server, "test.eim", 1, 16)
+	assertProfileState(t, server, testICCID, true)
+
+	disable := postJSON[enqueueResponse](t, server, "/v1/devices/"+testEID+"/profiles/"+testICCID+"/disable", nil, http.StatusAccepted)
+	runMockIPAOnce(t, server, device)
+	assertOperationDone(t, server, disable.Operations[0].ID)
+	assertProfileState(t, server, testICCID, false)
+}
+
 func TestInitialEIMBootstrapEndpoints(t *testing.T) {
 	t.Parallel()
 
@@ -548,15 +589,22 @@ func newTestServer(t *testing.T, store storage.Store, resolver TenantResolver) *
 	if err != nil {
 		t.Fatalf("NewStaticEUICCCertificateResolver() error = %v", err)
 	}
-	apiHandler := NewHTTPHandler(store, resolver, &euiccpkg.Service{
+	signer, err := signingfile.NewFromECDSA(fixture.EIMKey, fixture.EIMCertificate)
+	if err != nil {
+		t.Fatalf("NewFromECDSA() error = %v", err)
+	}
+	packageService := &euiccpkg.Service{
 		Store:  store,
-		Signer: newTestSigner(t),
+		Signer: signer,
 		EimID:  "test.eim",
-	})
+	}
+	apiHandler := NewHTTPHandler(store, resolver, packageService)
 	root := http.NewServeMux()
 	root.Handle("/v1/", apiHandler)
 	esipaHandler := esipa.NewHandler(store, storage.DefaultTenantID)
 	esipaHandler.EUICCPublicKey = euiccResolver
+	esipaHandler.PackageService = packageService
+	esipaHandler.EimFQDN = "test.eim"
 	root.Handle(esipa.DefaultPath, esipaHandler)
 	server := httptest.NewServer(root)
 	t.Cleanup(server.Close)
@@ -731,35 +779,6 @@ func (r *recordingResolver) ResolveTenant(ctx context.Context, _ *http.Request) 
 	}
 	r.calls.Add(1)
 	return r.tenantID, nil
-}
-
-type testSigner struct {
-	key *ecdsa.PrivateKey
-}
-
-func newTestSigner(t *testing.T) *testSigner {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKey() error = %v", err)
-	}
-	return &testSigner{key: key}
-}
-
-func (s *testSigner) Sign(ctx context.Context, payload []byte) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	digest := sha256.Sum256(payload)
-	return ecdsa.SignASN1(rand.Reader, s.key, digest[:])
-}
-
-func (s *testSigner) PublicKey() crypto.PublicKey {
-	return &s.key.PublicKey
-}
-
-func (s *testSigner) CertificateDER() []byte {
-	return nil
 }
 
 func mustEIDBytes(t *testing.T, eid string) []byte {

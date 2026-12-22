@@ -122,7 +122,10 @@ type OperationResult struct {
 	SequenceNumber int64
 	Status         OperationStatus
 	Payload        []byte
-	CreatedAt      time.Time
+	// Reason is a local failure explanation, such as an association-token
+	// candidate being learned or discarded. It is empty for ordinary card results.
+	Reason    string
+	CreatedAt time.Time
 }
 
 // EUICCPackageResult records the IPA-provided eUICC Package Result for a queued
@@ -133,6 +136,8 @@ type EUICCPackageResult struct {
 	SequenceNumber int64
 	Status         OperationStatus
 	Payload        []byte
+	// Reason is a local failure explanation stored with the result.
+	Reason string
 }
 
 // EIMConfig is an encoded eIM configuration record.
@@ -148,6 +153,18 @@ type AssociatedEIM struct {
 	EIMID         string
 	EIMIDType     *int64
 	ConfigPayload []byte
+	// CandidateAssociationToken is an unconfirmed token learned from an unsigned
+	// EuiccPackageError. It is not written into ConfigPayload until a signed
+	// eUICC result verifies with it.
+	CandidateAssociationToken *int64
+	// CandidateOperationID is the re-signed package queued to confirm the
+	// candidate. Zero means no confirmation package is outstanding.
+	CandidateOperationID int64
+	// CandidateAttemptDay is the UTC date (YYYY-MM-DD) of CandidateAttempts.
+	CandidateAttemptDay string
+	// CandidateAttempts counts candidate learns for this association on
+	// CandidateAttemptDay.
+	CandidateAttempts int
 }
 
 // Notification is an encoded notification emitted by an IPA/eUICC.

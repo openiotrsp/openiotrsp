@@ -253,13 +253,41 @@ func logPackageSigned(logger *slog.Logger, eimID string, input SignInput, counte
 }
 
 func (s *Service) associationToken(ctx context.Context, tenantID storage.TenantID, eid string) (*int64, error) {
-	return AssociationTokenForEIM(ctx, s.Store, tenantID, eid, s.EimID)
+	return SigningAssociationTokenForEIM(ctx, s.Store, tenantID, eid, s.EimID)
 }
 
-// AssociationTokenForEIM returns the associationToken from stored eIM Configuration
-// Data for eimID, or nil when the eIM is not associated or no token is configured.
-// Callers that build SGP.32 signature input treat nil as zero ('84 01 00').
+// AssociationTokenForEIM returns the committed associationToken from stored eIM
+// Configuration Data for eimID, or nil when the eIM is not associated or no
+// token is configured. Callers that build SGP.32 signature input treat nil as
+// zero ('84 01 00'). An unconfirmed candidate is not returned here.
 func AssociationTokenForEIM(ctx context.Context, store storage.Store, tenantID storage.TenantID, eid, eimID string) (*int64, error) {
+	associated, err := loadAssociatedEIM(ctx, store, tenantID, eid, eimID)
+	if err != nil || associated == nil {
+		return nil, err
+	}
+	return committedAssociationToken(associated)
+}
+
+// SigningAssociationTokenForEIM returns the token to place in SGP.32 signature
+// input: the committed token when present, otherwise an unconfirmed candidate,
+// otherwise nil (zero).
+func SigningAssociationTokenForEIM(ctx context.Context, store storage.Store, tenantID storage.TenantID, eid, eimID string) (*int64, error) {
+	associated, err := loadAssociatedEIM(ctx, store, tenantID, eid, eimID)
+	if err != nil || associated == nil {
+		return nil, err
+	}
+	committed, err := committedAssociationToken(associated)
+	if err != nil || committed != nil {
+		return committed, err
+	}
+	if associated.CandidateAssociationToken == nil {
+		return nil, nil
+	}
+	value := *associated.CandidateAssociationToken
+	return &value, nil
+}
+
+func loadAssociatedEIM(ctx context.Context, store storage.Store, tenantID storage.TenantID, eid, eimID string) (*storage.AssociatedEIM, error) {
 	if store == nil {
 		return nil, errors.New("euiccpkg: nil Store")
 	}
@@ -269,6 +297,13 @@ func AssociationTokenForEIM(ctx context.Context, store storage.Store, tenantID s
 	}
 	if err != nil {
 		return nil, err
+	}
+	return &associated, nil
+}
+
+func committedAssociationToken(associated *storage.AssociatedEIM) (*int64, error) {
+	if associated == nil {
+		return nil, nil
 	}
 	var config protocolasn1.EimConfigurationData
 	if err := protocolasn1.Decode(associated.ConfigPayload, &config); err != nil {
