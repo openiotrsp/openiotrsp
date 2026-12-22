@@ -532,6 +532,7 @@ func (s *Store) GetOperationResult(ctx context.Context, tenantID storage.TenantI
 		SequenceNumber: result.SequenceNumber,
 		Status:         result.Status,
 		Payload:        cloneBytes(result.Payload),
+		Reason:         result.Reason,
 		CreatedAt:      operation.UpdatedAt,
 	}, nil
 }
@@ -862,6 +863,10 @@ func cloneAssociatedEIM(associated storage.AssociatedEIM) storage.AssociatedEIM 
 	if associated.EIMIDType != nil {
 		value := *associated.EIMIDType
 		associated.EIMIDType = &value
+	}
+	if associated.CandidateAssociationToken != nil {
+		value := *associated.CandidateAssociationToken
+		associated.CandidateAssociationToken = &value
 	}
 	return associated
 }

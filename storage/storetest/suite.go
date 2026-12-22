@@ -180,6 +180,29 @@ func testRecords(t *testing.T, store storage.Store) {
 		t.Fatalf("associated eIM = %#v, want assoc.eim type %d", gotAssociated, eimType)
 	}
 	assertBytes(t, "associated eIM payload", gotAssociated.ConfigPayload, []byte("encoded-associated-eim"))
+	candidate := int64(16)
+	if err := store.SetAssociatedEIM(ctx, tenantID, storage.AssociatedEIM{
+		EID:                       eid,
+		EIMID:                     "assoc.eim",
+		EIMIDType:                 &eimType,
+		ConfigPayload:             []byte("encoded-associated-eim"),
+		CandidateAssociationToken: &candidate,
+		CandidateOperationID:      9,
+		CandidateAttemptDay:       "2026-12-22",
+		CandidateAttempts:         1,
+	}); err != nil {
+		t.Fatalf("SetAssociatedEIM(candidate) error = %v", err)
+	}
+	gotCandidate, err := store.GetAssociatedEIM(ctx, tenantID, eid, "assoc.eim")
+	if err != nil {
+		t.Fatalf("GetAssociatedEIM(candidate) error = %v", err)
+	}
+	if gotCandidate.CandidateAssociationToken == nil || *gotCandidate.CandidateAssociationToken != 16 {
+		t.Fatalf("candidate token = %#v, want 16", gotCandidate.CandidateAssociationToken)
+	}
+	if gotCandidate.CandidateOperationID != 9 || gotCandidate.CandidateAttemptDay != "2026-12-22" || gotCandidate.CandidateAttempts != 1 {
+		t.Fatalf("candidate metadata = %#v, want operation 9 day 2026-12-22 attempts 1", gotCandidate)
+	}
 	associatedList, err := store.ListAssociatedEIMs(ctx, tenantID, eid)
 	if err != nil {
 		t.Fatalf("ListAssociatedEIMs() error = %v", err)

@@ -232,6 +232,7 @@ func newIPAFeatures(raw []byte) *ipaFeatures {
 type resultResponse struct {
 	Status        string    `json:"status"`
 	PayloadBase64 string    `json:"payloadBase64"`
+	Reason        string    `json:"reason,omitempty"`
 	CreatedAt     time.Time `json:"createdAt"`
 }
 
@@ -824,6 +825,7 @@ func (h *Handler) operationResult(w http.ResponseWriter, r *http.Request) {
 		response.Result = &resultResponse{
 			Status:        string(result.Status),
 			PayloadBase64: base64.StdEncoding.EncodeToString(result.Payload),
+			Reason:        result.Reason,
 			CreatedAt:     result.CreatedAt,
 		}
 	}

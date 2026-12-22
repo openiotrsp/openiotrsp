@@ -179,7 +179,9 @@ func (r *Runner) handleEUICCPackage(
 			}
 			return err
 		}
-		r.applyOperationState(request, operation)
+		if operation != "unsigned-error" {
+			r.applyOperationState(request, operation)
+		}
 		r.acknowledgeNotifications(ack)
 		logger.Info("eUICC package notification acknowledged", "eid", hex.EncodeToString(r.EID), "operation", operation, "acknowledged", ack.SequenceNumbers)
 	} else {
@@ -190,7 +192,9 @@ func (r *Runner) handleEUICCPackage(
 			}
 			return err
 		}
-		r.applyOperationState(request, operation)
+		if operation != "unsigned-error" {
+			r.applyOperationState(request, operation)
+		}
 	}
 	logger.Info("eUICC package operation complete", "eid", hex.EncodeToString(r.EID), "operation", operation)
 	return nil
@@ -346,6 +350,13 @@ func (r *Runner) nextNotificationSequence() int64 {
 }
 
 func (r *Runner) buildPackageResult(request *protocolasn1.EuiccPackageRequest) (*protocolasn1.EuiccPackageResult, string, error) {
+	unsigned, rejected, err := unsignedAssociationTokenError(r.Fixture, r.device, request)
+	if err != nil {
+		return nil, "", err
+	}
+	if rejected {
+		return unsigned, "unsigned-error", nil
+	}
 	return SignedEUICCPackageResult(r.Fixture, r.device, request, 0)
 }
 

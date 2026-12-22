@@ -75,6 +75,8 @@ var (
 	// eUICC package results. Unsigned errors carry no eUICC signature; accepting
 	// them as terminal failures would let any caller who knows correlation IDs
 	// from GetEimPackage clear the pending queue without proof from the card.
+	// An unsigned error that carries associationToken may start a candidate
+	// learn; the token is committed only after a later signed result verifies.
 	errUnsignedEuiccPackageErrorRejected = errors.New("esipa: unsigned EuiccPackageResult rejected when eUICC result verification is enabled")
 
 	tagSequence         = bertlv.Universal.Constructed(16)
@@ -135,6 +137,13 @@ type Handler struct {
 	// during an indirect download always use ASN.1. Set this before Start or
 	// the first notification.
 	NotificationBinding func(ctx context.Context, notification NotificationForwardInfo) relay.NotificationBinding
+	// PackageService signs a replacement eUICC package after an association
+	// token candidate is learned. Production handlers set this; a nil service
+	// leaves unsigned errors with a token on the existing reject path.
+	PackageService *euiccpkg.Service
+	// EimFQDN is stored on an associated_eim row created while learning a
+	// candidate. Empty uses PackageService.EimID.
+	EimFQDN string
 	// notificationRetryBase is the first delay after a failed ES9+' delivery.
 	// Zero uses the default of one second. Later attempts double until a cap.
 	notificationRetryBase time.Duration
@@ -180,17 +189,42 @@ func EncodeResponse(response Response) ([]byte, error) {
 // Handle applies one decoded ESipa request to the Store and returns the decoded
 // response. HTTP and CoAP/DTLS transports call this same function.
 func Handle(ctx context.Context, store storage.Store, tenantID storage.TenantID, request Request) (Response, error) {
-	return handle(ctx, store, tenantID, request, nil, false, nil, nil, nil)
+	return handle(ctx, store, tenantID, request, nil, false, nil, nil, nil, packageResultEnv{})
 }
 
 func (h *Handler) handle(ctx context.Context, request Request) (Response, error) {
 	if h == nil {
 		return Response{}, errors.New("esipa: nil Handler")
 	}
-	return handle(ctx, h.Store, h.TenantID, request, h.EUICCPublicKey, h.AllowUnverifiedEUICCPackageResults, h.Relay, h.notificationForwarder(), h.Logger)
+	return handle(ctx, h.Store, h.TenantID, request, h.EUICCPublicKey, h.AllowUnverifiedEUICCPackageResults, h.Relay, h.notificationForwarder(), h.Logger, h.packageResultEnv())
 }
 
-func handle(ctx context.Context, store storage.Store, tenantID storage.TenantID, request Request, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool, relayService *relay.Relay, forward *notificationForward, logger *slog.Logger) (Response, error) {
+func (h *Handler) packageResultEnv() packageResultEnv {
+	if h == nil {
+		return packageResultEnv{}
+	}
+	return packageResultEnv{
+		packages: h.packageService(),
+		eimFQDN:  h.EimFQDN,
+		now:      h.now,
+	}
+}
+
+func (h *Handler) packageService() *euiccpkg.Service {
+	if h == nil || h.PackageService == nil || h.PackageService.Signer == nil || h.PackageService.EimID == "" {
+		return nil
+	}
+	service := *h.PackageService
+	if service.Store == nil {
+		service.Store = h.Store
+	}
+	if service.Logger == nil {
+		service.Logger = h.Logger
+	}
+	return &service
+}
+
+func handle(ctx context.Context, store storage.Store, tenantID storage.TenantID, request Request, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool, relayService *relay.Relay, forward *notificationForward, logger *slog.Logger, env packageResultEnv) (Response, error) {
 	if request.Message.Raw == nil {
 		return Response{}, errors.New("esipa: missing request message")
 	}
@@ -208,17 +242,17 @@ func handle(ctx context.Context, store storage.Store, tenantID storage.TenantID,
 		if store == nil {
 			return Response{}, errors.New("esipa: nil Store")
 		}
-		return handleProvideEimPackageResult(ctx, store, tenantID, request.Message.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger, request.Raw, forward)
+		return handleProvideEimPackageResult(ctx, store, tenantID, request.Message.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger, request.Raw, forward, env)
 	case request.Message.Raw.Tag.Equal(tagTransferPackage):
 		if store == nil {
 			return Response{}, errors.New("esipa: nil Store")
 		}
-		return handleTransferEimPackageResponse(ctx, store, tenantID, request.Message.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger, forward)
+		return handleTransferEimPackageResponse(ctx, store, tenantID, request.Message.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger, forward, env)
 	case request.Message.Raw.Tag.Equal(tagHandleNotify):
 		if store == nil {
 			return Response{}, errors.New("esipa: nil Store")
 		}
-		return handleNotification(ctx, store, tenantID, request.Message.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, forward)
+		return handleNotification(ctx, store, tenantID, request.Message.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, forward, env)
 	default:
 		return Response{}, fmt.Errorf("%w: %s", errUnsupportedMessage, request.Message.Raw.Tag.String())
 	}
@@ -424,7 +458,7 @@ func handleGetEimPackage(ctx context.Context, store storage.Store, tenantID stor
 
 // handleProvideEimPackageResult records one provide result. tlv is either the
 // BF50 itself or the BF3D envelope an IPAe wraps it in.
-func handleProvideEimPackageResult(ctx context.Context, store storage.Store, tenantID storage.TenantID, tlv *bertlv.TLV, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool, logger *slog.Logger, requestBytes []byte, forward *notificationForward) (Response, error) {
+func handleProvideEimPackageResult(ctx context.Context, store storage.Store, tenantID storage.TenantID, tlv *bertlv.TLV, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool, logger *slog.Logger, requestBytes []byte, forward *notificationForward, env packageResultEnv) (Response, error) {
 	provideTLV := provideResultTLV(tlv)
 	if provideTLV == nil {
 		return Response{}, fmt.Errorf("%w: %s does not carry a provide result", errUnsupportedMessage, firstTLVTagHex(tlv))
@@ -441,7 +475,7 @@ func handleProvideEimPackageResult(ctx context.Context, store storage.Store, ten
 	if code != nil {
 		return provideResultErrorResponse(*code)
 	}
-	ack, empty, err := recordEimPackageResult(ctx, store, tenantID, eid, request.EimPackageResult.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger, forward)
+	ack, empty, err := recordEimPackageResult(ctx, store, tenantID, eid, request.EimPackageResult.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger, forward, env)
 	if errors.Is(err, storage.ErrNotFound) {
 		return provideResultErrorResponse(provideResultErrorEIDNotFound)
 	}
@@ -454,7 +488,7 @@ func handleProvideEimPackageResult(ctx context.Context, store storage.Store, ten
 	return provideResultAckResponse(ack)
 }
 
-func handleTransferEimPackageResponse(ctx context.Context, store storage.Store, tenantID storage.TenantID, tlv *bertlv.TLV, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool, logger *slog.Logger, forward *notificationForward) (Response, error) {
+func handleTransferEimPackageResponse(ctx context.Context, store storage.Store, tenantID storage.TenantID, tlv *bertlv.TLV, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool, logger *slog.Logger, forward *notificationForward, env packageResultEnv) (Response, error) {
 	var request protocolasn1.TransferEimPackageResponse
 	if err := request.UnmarshalBERTLV(tlv); err != nil {
 		return Response{}, err
@@ -468,18 +502,18 @@ func handleTransferEimPackageResponse(ctx context.Context, store storage.Store, 
 	if code != nil {
 		return transferAckResponse(nil)
 	}
-	ack, _, err := recordEimPackageResult(ctx, store, tenantID, eid, request.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger, forward)
+	ack, _, err := recordEimPackageResult(ctx, store, tenantID, eid, request.Raw, euiccPublicKey, allowUnverifiedEUICCPackageResults, logger, forward, env)
 	if err != nil {
 		return Response{}, err
 	}
 	return transferAckResponse(ack)
 }
 
-func handleNotification(ctx context.Context, store storage.Store, tenantID storage.TenantID, tlv *bertlv.TLV, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool, forward *notificationForward) (Response, error) {
+func handleNotification(ctx context.Context, store storage.Store, tenantID storage.TenantID, tlv *bertlv.TLV, euiccPublicKey EUICCPublicKeyResolver, allowUnverifiedEUICCPackageResults bool, forward *notificationForward, env packageResultEnv) (Response, error) {
 	if provideResultTLV(tlv) != nil {
 		// A provide result delivered as a notification stays a notification:
 		// the eIM records it and answers with an empty body.
-		_, err := handleProvideEimPackageResult(ctx, store, tenantID, tlv, euiccPublicKey, allowUnverifiedEUICCPackageResults, nil, nil, forward)
+		_, err := handleProvideEimPackageResult(ctx, store, tenantID, tlv, euiccPublicKey, allowUnverifiedEUICCPackageResults, nil, nil, forward, env)
 		return Response{}, err
 	}
 	notifications, err := notificationsFromHandleNotification(tlv)
@@ -668,6 +702,7 @@ func recordEimPackageResult(
 	allowUnverifiedEUICCPackageResults bool,
 	logger *slog.Logger,
 	forward *notificationForward,
+	env packageResultEnv,
 ) (*protocolasn1.EimAcknowledgements, bool, error) {
 	if tlv == nil {
 		return nil, false, errors.New("esipa: missing EimPackageResult")
@@ -710,6 +745,13 @@ func recordEimPackageResult(
 	}
 	logProvideResultOutcome(logger, eid, &result)
 	if result.Kind == protocolasn1.EuiccPackageResultErrorUnsigned && !allowUnverifiedEUICCPackageResults {
+		ack, handled, err := handleUnsignedAssociationToken(ctx, store, tenantID, eid, &result, payload, logger, env)
+		if err != nil {
+			return nil, false, err
+		}
+		if handled {
+			return ack, false, nil
+		}
 		return nil, false, errUnsignedEuiccPackageErrorRejected
 	}
 	resultDER, err := resultTLV.MarshalBinary()
@@ -748,6 +790,16 @@ func recordEimPackageResult(
 		} else {
 			domain, status, err = verifiedOperationResult(ctx, store, operation, tenantID, eid, resultDER, publicKey)
 			if err != nil {
+				failed, failErr := failCandidateVerification(ctx, store, tenantID, eid, operation, payload, logger, err)
+				if failErr != nil {
+					return nil, false, failErr
+				}
+				if failed {
+					continue
+				}
+				return nil, false, err
+			}
+			if err := confirmAssociationTokenCandidate(ctx, store, tenantID, eid, operation, logger); err != nil {
 				return nil, false, err
 			}
 		}
@@ -903,7 +955,7 @@ func verifiedOperationResult(
 	// selecting this operation). Do not pass operations.sequence_number as
 	// ResultInput.SequenceNumber; that field is the expected eUICC
 	// EuiccPackageResultDataSigned.seqNumber (0 skips the check).
-	token, err := euiccpkg.AssociationTokenForEIM(ctx, store, tenantID, eid, request.EimID)
+	token, err := euiccpkg.SigningAssociationTokenForEIM(ctx, store, tenantID, eid, request.EimID)
 	if err != nil {
 		return nil, storage.OperationFailed, err
 	}
